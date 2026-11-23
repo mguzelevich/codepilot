@@ -5,6 +5,7 @@ edition = "2024"
 description = "Repository code metrics (Markdown/CSV) and personal-data scrubbing for GitHub / GitLab / Bitbucket"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
+repository = "https://github.com/mguzelevich/codepilot"
 rust-version = "1.88"
 keywords = ["git", "metrics", "pii", "anonymize", "gitlab"]
 categories = ["command-line-utilities", "development-tools"]
