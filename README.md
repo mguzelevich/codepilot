@@ -42,6 +42,7 @@ codepilot bundle ~/exports -o ~/bundles --groups groups.tsv   # one .tar.gz per 
 | `authors <dir...>` | repositories, `prs.json` | `<out>/authors.json`, `authors.csv`, `authors.md` |
 | `scrub <dir...>` | repositories, registry | `<dest>/<path>.git`, `<dest>/<path>.prs.json`, `<out>/scrub-report.{md,csv}` |
 | `export [prefix...]` | hosting export APIs | `<out>/<path>.tar.gz`, `<out>/export-status.csv` |
+| `scrub-export <dir...>` | export archives, registry | `<dest>/<same path>.tar.gz`, `<out>/scrub-export-report.{md,csv}` |
 | `bundle <dir...>` | export archives | `<out>/<group>.tar.gz`, `INDEX.csv`, `descriptions.csv`, overall `metrics.*` |
 
 `sync` and `prs` take gitall's options: `-e file`, `-r root`, `-a account`, `-j jobs`,
@@ -146,6 +147,33 @@ export (default 180). A complete archive that is already there is kept; `--force
 GitLab answers 404 to an export request when project export is turned off for the server (admin
 setting `project_export_enabled`) or the token lacks the Maintainer role. The token needs the
 `api` scope.
+
+## Scrub export
+
+`scrub-export` writes a clean copy of every GitLab export archive it finds, under the same
+relative path in `--dest`. An archive keeps its entries, their names and their order, so it is
+still a GitLab project export:
+
+- **`project.bundle`.** The history is rewritten like `scrub` does it: pseudonyms, messages,
+  file contents in every commit, removed paths. Every ref of the bundle is kept, the merge
+  request heads and keep-around refs too; a keep-around ref is renamed after its new commit.
+- **`tree/**/*.json`, `*.ndjson`.** Members, authors and commit identities become the same
+  pseudonyms as in the history. Titles, descriptions, notes and diffs go through the detectors;
+  the diff of a removed path is emptied, the diff of a configuration file follows the
+  configuration rules. Commit ids follow the rewrite, the eight character ids in system notes
+  too. A line that needs no change is copied byte for byte.
+- **`uploads/`.** Attachments are left out: nobody can check an image for personal data.
+
+`--drop-dir NAME` removes directories with that name from the history, `--secrets FILE` replaces
+each value listed in the file (one per line, 8 characters or more) by `REDACTED` wherever it is
+written, and `--keep-repos DIR` keeps the clean bare repositories for checks and metrics. The
+registry is shared with `scrub` (`--registry`). `scrub-export-report.csv` has one row per archive
+with what was changed and what the final check still found; leftovers make the exit code `1`.
+
+An archive with a wiki or design bundle, or with LFS objects, is refused: those parts cannot be
+cleaned. A value that only a secret scanner recognises (a base64 block inside a string, a token
+in a script) is not found by the detectors: run the scanner over `--keep-repos`, put what it
+reports into the `--secrets` file and run again.
 
 ## Bundle
 

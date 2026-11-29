@@ -631,6 +631,8 @@ pub struct Replacer {
     by_login: HashMap<String, Pseudonym>,
     kept: BTreeSet<String>,
     seed: u64,
+    /// values given with `--secrets`: replaced wherever they are written
+    literals: Option<AhoCorasick>,
 }
 
 impl Replacer {
@@ -684,7 +686,44 @@ impl Replacer {
             by_login,
             kept,
             seed: fnv(registry.salt.as_bytes(), 0),
+            literals: None,
         }
+    }
+
+    /// Values that are replaced by `REDACTED` in every text, exactly as written. Short ones are
+    /// left out: they would match inside ordinary words.
+    pub fn set_literals(&mut self, values: &[String]) {
+        let mut list: Vec<&str> = values
+            .iter()
+            .map(|v| v.trim())
+            .filter(|v| v.len() >= 8 && *v != "REDACTED")
+            .collect();
+        list.sort();
+        list.dedup();
+        self.literals = (!list.is_empty()).then(|| {
+            AhoCorasick::builder()
+                .match_kind(MatchKind::LeftmostLongest)
+                .build(&list)
+                .expect("literal automaton")
+        });
+    }
+
+    fn replace_literals(&self, data: &[u8], counts: &mut Counts) -> Option<Vec<u8>> {
+        let ac = self.literals.as_ref()?;
+        let mut out: Vec<u8> = Vec::new();
+        let (mut last, mut hits) = (0, 0);
+        for m in ac.find_iter(data) {
+            out.extend_from_slice(&data[last..m.start()]);
+            out.extend_from_slice(b"REDACTED");
+            last = m.end();
+            hits += 1;
+        }
+        if hits == 0 {
+            return None;
+        }
+        out.extend_from_slice(&data[last..]);
+        counts.add("secret", hits);
+        Some(out)
     }
 
     /// stand-in for an address that belongs to nobody in the registry
@@ -812,6 +851,13 @@ impl Replacer {
 
     /// Aliases first, then the generic detectors on what is left. `None` when nothing changed.
     pub fn scrub_text(&self, data: &[u8], counts: &mut Counts) -> Option<Vec<u8>> {
+        match self.replace_literals(data, counts) {
+            Some(first) => Some(self.scrub_rest(&first, counts).unwrap_or(first)),
+            None => self.scrub_rest(data, counts),
+        }
+    }
+
+    fn scrub_rest(&self, data: &[u8], counts: &mut Counts) -> Option<Vec<u8>> {
         let replaced = self.replace_aliases(data, counts);
         let current: &[u8] = replaced.as_deref().unwrap_or(data);
         match std::str::from_utf8(current) {

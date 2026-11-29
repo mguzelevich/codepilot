@@ -3,6 +3,7 @@
 mod archive;
 mod authors;
 mod bundle;
+mod cleanexport;
 mod export;
 mod gitx;
 mod loc;
@@ -157,6 +158,38 @@ enum Command {
         local: LocalArgs,
         #[command(flatten)]
         registry: RegistryArgs,
+    },
+    /// Write clean copies of GitLab export archives: the same entries, with the history of
+    /// project.bundle and the people and texts of the metadata scrubbed
+    ScrubExport {
+        /// directories with GitLab export archives (.tar.gz), searched recursively
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// where the clean archives go, under the same relative paths
+        #[arg(
+            short,
+            long,
+            value_name = "dir",
+            default_value = "codepilot-clean-export"
+        )]
+        dest: PathBuf,
+        /// where the report and the author registry are written
+        #[arg(short, long, value_name = "dir", default_value = "codepilot-out")]
+        out: PathBuf,
+        #[command(flatten)]
+        registry: RegistryArgs,
+        /// keep the clean bare repositories in this directory
+        #[arg(long, value_name = "dir")]
+        keep_repos: Option<PathBuf>,
+        /// remove directories with this name from the history (may be repeated)
+        #[arg(long, value_name = "name")]
+        drop_dir: Vec<String>,
+        /// file with one secret value per line: each is replaced by REDACTED wherever it is
+        /// written (history, messages, metadata); values under 8 characters are ignored
+        #[arg(long, value_name = "file")]
+        secrets: Option<PathBuf>,
+        #[arg(short, long, value_name = "n")]
+        jobs: Option<usize>,
     },
     /// Write clean copies of the repositories: people become pseudonyms, personal data is removed
     Scrub {
@@ -618,6 +651,32 @@ fn main() -> ExitCode {
                     );
                     true
                 })
+        }
+        Command::ScrubExport {
+            paths,
+            dest,
+            out,
+            registry,
+            keep_repos,
+            drop_dir,
+            secrets,
+            jobs,
+        } => {
+            pool(jobs);
+            pii::set_extra_drop_dirs(&drop_dir);
+            cleanexport::run(&cleanexport::Options {
+                paths,
+                dest,
+                out,
+                registry: registry.registry,
+                no_name_merge: registry.no_name_merge,
+                scrub: scrub::Options {
+                    delete_paths: true,
+                    redact_blobs: true,
+                },
+                keep_repos,
+                secrets,
+            })
         }
         Command::Scrub {
             local,

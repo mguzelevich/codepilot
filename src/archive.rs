@@ -249,7 +249,7 @@ fn open_gitlab(path: &Path, tmp: &Path, rel: &str) -> Result<Parts> {
 
 /// An empty bare repository. Refs are kept in a reftable when git can: branch names that differ
 /// only in letter case then fit on a case-insensitive file system.
-fn init_bare(dir: &Path) -> Result<()> {
+pub fn init_bare(dir: &Path) -> Result<()> {
     if gitx::run(dir, &["init", "-q", "--bare", "--ref-format=reftable"]).is_ok() {
         return Ok(());
     }
@@ -257,7 +257,7 @@ fn init_bare(dir: &Path) -> Result<()> {
 }
 
 /// the default branch named by the export when it exists, else main / master / any branch
-fn pick_default(dir: &Path, named: &str) -> String {
+pub fn pick_default(dir: &Path, named: &str) -> String {
     let exists = |b: &str| {
         gitx::text(
             dir,

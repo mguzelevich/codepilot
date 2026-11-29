@@ -737,6 +737,8 @@ fn make_gitlab_export(root: &Path, dir: &Path) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
     let archive = dir.join("team__shop-api.tar.gz");
     let out = Command::new("tar")
+        // macOS: no `._name` companions, a GitLab export has none
+        .env("COPYFILE_DISABLE", "1")
         .arg("czf")
         .arg(&archive)
         .arg("-C")
@@ -907,4 +909,107 @@ fn bundle_rejects_a_broken_archive() {
     ]);
     assert!(!ok, "{log}");
     assert!(log.contains("team/broken"), "{log}");
+}
+
+fn tar_list(archive: &Path) -> String {
+    let out = Command::new("tar")
+        .arg("tzf")
+        .arg(archive)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn scrub_export_keeps_the_structure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let exports = root.join("exports");
+    let original = make_gitlab_export(root, &exports);
+    let clean = root.join("clean");
+    let out = root.join("out");
+    let (ok, log) = codepilot(&[
+        "scrub-export",
+        &exports.to_string_lossy(),
+        "--dest",
+        &clean.to_string_lossy(),
+        "-o",
+        &out.to_string_lossy(),
+    ]);
+    assert!(ok, "{log}");
+
+    // the same entries in the same order
+    let result = clean.join("team__shop-api.tar.gz");
+    assert_eq!(tar_list(&original), tar_list(&result));
+
+    let x = root.join("unpacked");
+    std::fs::create_dir_all(&x).unwrap();
+    let status = Command::new("tar")
+        .arg("xzf")
+        .arg(&result)
+        .arg("-C")
+        .arg(&x)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(std::fs::read_to_string(x.join("VERSION")).unwrap(), "0.2.4");
+
+    // the history: every branch and tag is there, nobody is named
+    let repo = root.join("check.git");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "--bare"], IVAN);
+    git(
+        &repo,
+        &[
+            "fetch",
+            "-q",
+            &x.join("project.bundle").to_string_lossy(),
+            "+refs/*:refs/*",
+        ],
+        IVAN,
+    );
+    let people = git(
+        &repo,
+        &["log", "--all", "--format=%an <%ae> %cn <%ce>"],
+        IVAN,
+    );
+    assert!(!people.is_empty());
+    for line in people.lines() {
+        assert!(
+            !line.contains("Petrenko") && !line.contains("corp.example.ua"),
+            "{line}"
+        );
+    }
+    let refs = |dir: &Path| {
+        git(
+            dir,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/heads",
+                "refs/tags",
+            ],
+            IVAN,
+        )
+    };
+    assert_eq!(refs(&root.join("team/shop-api")), refs(&repo));
+
+    // the metadata: the note author is a pseudonym, the merge commit is one of the new history
+    let mrs = std::fs::read_to_string(x.join("tree/project/merge_requests.ndjson")).unwrap();
+    assert_eq!(mrs.lines().count(), 2);
+    let first = mrs.lines().next().unwrap();
+    assert!(!first.contains(r#""name":"Ivan""#), "{first}");
+    assert!(!first.contains(r#""name": "Ivan""#), "{first}");
+    let sha = first
+        .split(r#""merge_commit_sha":""#)
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or_else(|| panic!("no merge commit id in {first}"));
+    assert_eq!(
+        git(&repo, &["cat-file", "-t", sha], IVAN).trim(),
+        "commit",
+        "the merge commit id does not follow the rewrite"
+    );
+    let report = std::fs::read_to_string(out.join("scrub-export-report.csv")).unwrap();
+    assert!(report.contains("team__shop-api.tar.gz,clean"), "{report}");
 }

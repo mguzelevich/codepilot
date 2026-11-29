@@ -2,7 +2,7 @@
 //! Values are replaced by neutral ones of the same shape, never left as an empty string.
 
 use std::collections::BTreeMap;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use regex::Regex;
 
@@ -237,7 +237,7 @@ pub fn is_config_file(path: &str) -> bool {
 
 static CONFIG_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"^(\s*(?:-\s+)?(?:export\s+)?["']?([A-Za-z][A-Za-z0-9_.\-]*)["']?\s*[=:]\s*)(["']?)([^\s"']+)(["']?)(?:\s+#.*)?\s*$"#,
+        r#"^(\s*(?:(?:[#;]+|//)\s*)?(?:-\s+)?(?:export\s+)?["']?([A-Za-z][A-Za-z0-9_.\-]*)["']?\s*[=:]\s*)(["']?)([^\s"']+)(["']?)(?:\s+#.*)?\s*$"#,
     )
     .unwrap()
 });
@@ -308,6 +308,28 @@ fn secret_key(key: &str) -> bool {
             }))
 }
 
+/// A key with a secret word anywhere in it: `PROJECT_TOKEN_OVERRIDE`, `password_cdm`.
+fn secret_word(key: &str) -> bool {
+    key.to_lowercase()
+        .split(['_', '.', '-'])
+        .any(|w| matches!(w, "password" | "passwd" | "secret" | "token" | "apikey"))
+}
+
+/// letters and digits mixed, long, and nothing that makes it a path, an address or a phrase
+fn random_looking(value: &str) -> bool {
+    value.len() >= 16
+        && value.bytes().any(|b| b.is_ascii_digit())
+        && value.bytes().any(|b| b.is_ascii_alphabetic())
+        && !value.contains(['/', '.', ':', ',', '(', '$', '{'])
+}
+
+static BASE64_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"^(\s*(?:(?:[#;]+|//)\s*)?(?:-\s+)?(?:["']?[A-Za-z][A-Za-z0-9_.\-]*["']?\s*[=:]\s*)?["']?)([A-Za-z0-9+/]{60,}={0,2})(["']?\s*)$"#,
+    )
+    .unwrap()
+});
+
 /// `scheme://user:password@host`
 static URL_CREDENTIALS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(://[^/\s:@'"]+:)([^/\s@'"]+)(@)"#).unwrap());
@@ -325,11 +347,27 @@ pub fn redact_config_line(line: &str) -> Option<String> {
             .into_owned();
         return Some(redact_config_line(&out).unwrap_or(out));
     }
-    let caps = CONFIG_SECRET_RE.captures(line.trim_end_matches(['\n', '\r']))?;
-    if !secret_key(&caps[2]) || caps[3] != caps[5] {
+    let bare = line.trim_end_matches(['\n', '\r']);
+    // a long base64 value, alone on its line or after a key: an encoded credential or key
+    if let Some(c) = BASE64_VALUE_RE.captures(bare) {
+        let v = &c[2];
+        if v.bytes().any(|b| b.is_ascii_uppercase())
+            && v.bytes().any(|b| b.is_ascii_lowercase())
+            && v.bytes().any(|b| b.is_ascii_digit())
+        {
+            let mut out = format!("{}REDACTED{}", &c[1], &c[3]);
+            out.push_str(&line[bare.len()..]);
+            return Some(out);
+        }
+    }
+    let caps = CONFIG_SECRET_RE.captures(bare)?;
+    if caps[3] != caps[5] {
         return None;
     }
     let value = &caps[4];
+    if !secret_key(&caps[2]) && !(secret_word(&caps[2]) && random_looking(value)) {
+        return None;
+    }
     let lower = value.to_lowercase();
     if value.len() < 4
         || value == "REDACTED"
@@ -476,10 +514,28 @@ fn photo_hit(p: &[String]) -> bool {
             .any(|part| PHOTO_DIRS.contains(&part.as_str()))
 }
 
+static EXTRA_DROP_DIRS: OnceLock<Vec<String>> = OnceLock::new();
+
+/// Directory names given with `--drop-dir`: removed from the history wherever they appear.
+pub fn set_extra_drop_dirs(names: &[String]) {
+    let _ = EXTRA_DROP_DIRS.set(names.iter().map(|n| n.to_lowercase()).collect());
+}
+
 /// Why a path is removed from the history: (kind, removed prefix). `None` keeps the path.
 pub fn drop_path(path: &str) -> Option<(&'static str, String)> {
     let p = parts(path);
     let name = p.last()?.clone();
+    if let Some(extra) = EXTRA_DROP_DIRS.get()
+        && let Some(index) = p[..p.len() - 1]
+            .iter()
+            .position(|part| extra.contains(&part.to_lowercase()))
+    {
+        let original: Vec<&str> = path
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        return Some(("data", original[..=index].join("/")));
+    }
     for (index, part) in p.iter().enumerate().take(p.len() - 1) {
         if DROP_DIRS.contains(&part.as_str()) {
             if part == "vendor" && asset_vendor_at(&p, index) {
@@ -647,7 +703,7 @@ static PEM_RE: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 static KNOWN_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,}|glpat-[A-Za-z0-9_\-]{20,}|xox[baprs]-[A-Za-z0-9\-]{20,}|AKIA[0-9A-Z]{16}|sk_live_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_\-]{35})\b").unwrap()
+    Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,}|glpat-[A-Za-z0-9_\-]{20,}|xox[baprs]-[A-Za-z0-9\-]{20,}|AKIA[0-9A-Z]{16}|sk_live_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_\-]{35}|GOCSPX-[A-Za-z0-9_\-]{20,}|eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}|https://hooks\.slack\.com/services/[A-Za-z0-9/]{20,})\b").unwrap()
 });
 
 const TEST_PANS: [&str; 8] = [
@@ -1189,6 +1245,42 @@ mod tests {
         }
         assert!(is_config_file(".env.prod") && is_config_file("app/application.yml"));
         assert!(!is_config_file("src/settings.py"));
+    }
+
+    #[test]
+    fn config_secrets_in_comments_and_encoded() {
+        assert_eq!(
+            redact_config_line("#   password: Qw7xPl2m\n").unwrap(),
+            "#   password: REDACTED\n"
+        );
+        assert_eq!(
+            redact_config_line("  CHART_PROJECT_TOKEN_OVERRIDE: 02f1a9c47b3d58e60a1b2c3d4e5f67\n")
+                .unwrap(),
+            "  CHART_PROJECT_TOKEN_OVERRIDE: REDACTED\n"
+        );
+        assert!(redact_config_line("  TOKEN_URL: https://sso.example.com/token\n").is_none());
+        assert!(redact_config_line("  secret_name: billing-service-credentials\n").is_none());
+        let blob = "dXNlcm5hbWU6IGJpbGxpbmcKcGFzc3dvcmQ6IFF3N3hQbDJtWnk5IQo0dXNlcm5hbWU2";
+        assert_eq!(
+            redact_config_line(&format!("  application-secrets.yml: {blob}\n")).unwrap(),
+            "  application-secrets.yml: REDACTED\n"
+        );
+        assert_eq!(
+            redact_config_line(&format!("    {blob}\n")).unwrap(),
+            "    REDACTED\n"
+        );
+        // a digest is hexadecimal: no upper case letters, so it stays
+        let digest = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+        assert!(redact_config_line(&format!("checksum: {digest}\n")).is_none());
+    }
+
+    #[test]
+    fn known_tokens() {
+        let mut c = Counts::default();
+        let text = format!("notify: https://hooks.slack.com/{}/T01ABCDEF/B02GHIJKL/abcdefGHIJKL0123456789xy\njwt eyJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJzaG9wIn0.c2lnbmF0dXJlLXZhbHVl done\n", "services");
+        let out = redact(&text, &mut c, &|e| e.to_string()).unwrap();
+        assert!(!out.contains("hooks.slack.com/services/T01"), "{out}");
+        assert!(!out.contains("eyJhbGci"), "{out}");
     }
 
     #[test]
