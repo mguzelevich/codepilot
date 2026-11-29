@@ -73,7 +73,7 @@ struct Done {
 static SHA_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[0-9a-f]{40}\b").unwrap());
 static SHORT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[0-9a-f]{8}\b").unwrap());
 static MENTION_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(^|[^\w.@/+-])@([a-z0-9][a-z0-9._-]{2,})").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)(^|[^\w.@/+-])@([a-z0-9][a-z0-9._-]{2,})").unwrap());
 /// words after `@` in notes that are no people
 const MENTION_SKIP: [&str; 12] = [
     "here", "all", "channel", "everyone", "param", "return", "throws", "media", "import", "types",
@@ -213,7 +213,7 @@ fn json_files(x: &Path, entries: &[Entry]) -> Vec<(PathBuf, bool)> {
         .iter()
         .filter(|e| e.file)
         .filter_map(|e| e.name.as_deref())
-        .filter(|n| !n.starts_with("uploads/") && !n.starts_with("avatar/"))
+        .filter(|n| !n.starts_with("uploads/"))
         .filter(|n| n.ends_with(".json") || n.ends_with(".ndjson"))
         .map(|n| (x.join(n), n.ends_with(".ndjson")))
         .collect()
@@ -487,14 +487,20 @@ impl Json<'_> {
             let m = c.get(2).unwrap();
             let login = m.as_str().trim_end_matches(['.', '-']);
             let after = text[m.start() + login.len()..].chars().next();
+            let lower = login.to_lowercase();
             if after == Some('/')
-                || crate::authors::CODE_AT_WORDS.contains(&login)
-                || MENTION_SKIP.contains(&login)
+                || crate::authors::CODE_AT_WORDS.contains(&lower.as_str())
+                || MENTION_SKIP.contains(&lower.as_str())
             {
                 continue;
             }
+            let new = self.replacer.login(login);
+            // `@Override`, `@Autowired`: a capitalised word nobody in the registry answers to
+            if new.starts_with("anon-") && login.starts_with(|c: char| c.is_ascii_uppercase()) {
+                continue;
+            }
             out.push_str(&text[last..m.start()]);
-            out.push_str(&self.replacer.login(login));
+            out.push_str(&new);
             last = m.start() + login.len();
         }
         if last == 0 {
