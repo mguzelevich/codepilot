@@ -697,3 +697,214 @@ fn scrub_renames_everywhere() {
         "{report}"
     );
 }
+
+/// A GitLab project export made on the spot: bundle, project.json, merge requests.
+fn make_gitlab_export(root: &Path, dir: &Path) -> PathBuf {
+    let repo = make_repo(root);
+    let merge = git(&repo, &["rev-parse", "HEAD~1"], IVAN)
+        .trim()
+        .to_string();
+    let x = root.join("export-src");
+    std::fs::create_dir_all(x.join("tree/project")).unwrap();
+    git(
+        &repo,
+        &[
+            "bundle",
+            "create",
+            "-q",
+            &x.join("project.bundle").to_string_lossy(),
+            "--all",
+        ],
+        IVAN,
+    );
+    write(&x, "VERSION", "0.2.4");
+    write(
+        &x,
+        "tree/project.json",
+        r#"{"description": "Shop API that takes orders and payments for the web store", "default_branch": "main"}"#,
+    );
+    let mrs = [
+        format!(
+            r#"{{"iid": 7, "title": "PAY-12 add payments", "description": "", "state": "merged", "source_branch": "feature/pay", "author_id": 2, "merge_commit_sha": "{merge}", "notes": [{{"note": "please add a test for refunds", "author_id": 1, "system": false, "author": {{"name": "Ivan"}}}}]}}"#
+        ),
+        r#"{"iid": 9, "title": "draft: refunds", "description": "", "state": "opened", "source_branch": "refunds", "author_id": 1, "notes": []}"#.to_string(),
+    ];
+    write(
+        &x,
+        "tree/project/merge_requests.ndjson",
+        &(mrs.join("\n") + "\n"),
+    );
+    std::fs::create_dir_all(dir).unwrap();
+    let archive = dir.join("team__shop-api.tar.gz");
+    let out = Command::new("tar")
+        .arg("czf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&x)
+        .arg(".")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    archive
+}
+
+#[test]
+fn bundle_of_exports() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let exports = root.join("exports");
+    let original = make_gitlab_export(root, &exports);
+    let groups = root.join("groups.tsv");
+    write(root, "groups.tsv", "shop\tShop and payments\tteam\n");
+    let out = root.join("bundles");
+    let (ok, log) = codepilot(&[
+        "bundle",
+        &exports.to_string_lossy(),
+        "-o",
+        &out.to_string_lossy(),
+        "--groups",
+        &groups.to_string_lossy(),
+        "--base-url",
+        "https://git.example.com",
+    ]);
+    assert!(ok, "{log}");
+
+    let package = out.join("shop.tar.gz");
+    let list = Command::new("tar")
+        .arg("tzf")
+        .arg(&package)
+        .output()
+        .unwrap();
+    let list = String::from_utf8_lossy(&list.stdout).into_owned();
+    let names: Vec<&str> = list.lines().map(|l| l.trim_start_matches("./")).collect();
+    for want in [
+        "README.md",
+        "metrics.md",
+        "metrics.csv",
+        "repos.csv",
+        "prs.csv",
+        "team/shop-api/project.bundle",
+        "team/shop-api/tree/project.json",
+        "team/shop-api/tree/project/merge_requests.ndjson",
+    ] {
+        assert!(names.contains(&want), "{want} missing in {names:?}");
+    }
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.ends_with(".tar.gz") || n.ends_with(".zip")),
+        "an archive inside the archive: {names:?}"
+    );
+
+    // the export is copied unchanged
+    let unpacked = root.join("unpacked");
+    std::fs::create_dir_all(&unpacked).unwrap();
+    let status = Command::new("tar")
+        .arg("xzf")
+        .arg(&package)
+        .arg("-C")
+        .arg(&unpacked)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let src = root.join("export-src/project.bundle");
+    assert_eq!(
+        std::fs::read(&src).unwrap(),
+        std::fs::read(unpacked.join("team/shop-api/project.bundle")).unwrap()
+    );
+    assert!(original.is_file());
+
+    let readme = std::fs::read_to_string(unpacked.join("README.md")).unwrap();
+    assert!(readme.starts_with("# Shop and payments"), "{readme}");
+    assert!(
+        readme.contains(
+            "**`team/shop-api`**: Shop API that takes orders and payments for the web store."
+        ),
+        "{readme}"
+    );
+    let metrics = std::fs::read_to_string(unpacked.join("metrics.csv")).unwrap();
+    let row = metrics.lines().find(|l| l.starts_with("team,")).unwrap();
+    let cells: Vec<&str> = row.split(',').collect();
+    // # of PRs and # of Merged PRs come from merge_requests.ndjson
+    assert_eq!((cells[5], cells[6]), ("2", "1"), "{metrics}");
+    let repos = std::fs::read_to_string(unpacked.join("repos.csv")).unwrap();
+    assert!(
+        repos.contains("https://git.example.com/team/shop-api"),
+        "{repos}"
+    );
+
+    // the draft of the descriptions and the index are next to the packages
+    let drafts = std::fs::read_to_string(out.join("descriptions.csv")).unwrap();
+    assert!(drafts.contains("team/shop-api"), "{drafts}");
+    let index = std::fs::read_to_string(out.join("INDEX.csv")).unwrap();
+    assert!(
+        index.contains("shop.tar.gz,Shop and payments,1,1,"),
+        "{index}"
+    );
+
+    // an edited description wins on the next run
+    let edited = root.join("edited.csv");
+    write(
+        root,
+        "edited.csv",
+        "repo,description\nteam/shop-api,Order and payment API.\n",
+    );
+    let (ok, log) = codepilot(&[
+        "bundle",
+        &exports.to_string_lossy(),
+        "-o",
+        &out.to_string_lossy(),
+        "--groups",
+        &groups.to_string_lossy(),
+        "--descriptions",
+        &edited.to_string_lossy(),
+    ]);
+    assert!(ok, "{log}");
+    let again = root.join("again");
+    std::fs::create_dir_all(&again).unwrap();
+    Command::new("tar")
+        .arg("xzf")
+        .arg(&package)
+        .arg("-C")
+        .arg(&again)
+        .arg("./README.md")
+        .status()
+        .unwrap();
+    let readme = std::fs::read_to_string(again.join("README.md"))
+        .or_else(|_| {
+            Command::new("tar")
+                .arg("xzf")
+                .arg(&package)
+                .arg("-C")
+                .arg(&again)
+                .arg("README.md")
+                .status()
+                .unwrap();
+            std::fs::read_to_string(again.join("README.md"))
+        })
+        .unwrap();
+    assert!(
+        readme.contains("**`team/shop-api`**: Order and payment API."),
+        "{readme}"
+    );
+}
+
+#[test]
+fn bundle_rejects_a_broken_archive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let exports = tmp.path().join("exports");
+    std::fs::create_dir_all(&exports).unwrap();
+    std::fs::write(exports.join("team__broken.tar.gz"), b"not a gzip file").unwrap();
+    let (ok, log) = codepilot(&[
+        "bundle",
+        &exports.to_string_lossy(),
+        "-o",
+        &tmp.path().join("out").to_string_lossy(),
+    ]);
+    assert!(!ok, "{log}");
+    assert!(log.contains("team/broken"), "{log}");
+}

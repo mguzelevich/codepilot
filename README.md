@@ -27,6 +27,13 @@ codepilot metrics ~/clean -o clean-metrics        #    the same sheet for what i
 Steps 3 to 5 work on any directory of git repositories, working clones or bare, without tokens.
 Steps 1 and 2 are optional: without step 2 the PR columns come from merge and squash commit messages.
 
+When the delivery must be the platform's own exports instead of clones:
+
+```sh
+codepilot export group/ -o ~/exports             # one unmodified .tar.gz per repository
+codepilot bundle ~/exports -o ~/bundles --groups groups.tsv   # one .tar.gz per group
+```
+
 | Command | Reads | Writes |
 |---|---|---|
 | `sync [prefix...]` | hosting APIs | clones under `GITALL_ROOT` |
@@ -34,6 +41,8 @@ Steps 1 and 2 are optional: without step 2 the PR columns come from merge and sq
 | `metrics <dir...>` | repositories | `<out>/metrics.md`, `metrics.csv`, `repos.csv`, `prs.csv` |
 | `authors <dir...>` | repositories, `prs.json` | `<out>/authors.json`, `authors.csv`, `authors.md` |
 | `scrub <dir...>` | repositories, registry | `<dest>/<path>.git`, `<dest>/<path>.prs.json`, `<out>/scrub-report.{md,csv}` |
+| `export [prefix...]` | hosting export APIs | `<out>/<path>.tar.gz`, `<out>/export-status.csv` |
+| `bundle <dir...>` | export archives | `<out>/<group>.tar.gz`, `INDEX.csv`, `descriptions.csv`, overall `metrics.*` |
 
 `sync` and `prs` take gitall's options: `-e file`, `-r root`, `-a account`, `-j jobs`,
 `--skip-archived`, `--skip-forks`, `-n`. The local commands take `-o out` (default `codepilot-out`),
@@ -118,3 +127,44 @@ writes one `.bundle` file per repository.
 Known limits: lock files, minified bundles, binaries and blobs over 64 MB are not rewritten (row-data files of that size lose their content). Single
 word names are replaced in commit identities only, not inside files. Phone-like test data is zeroed
 too, so tests of phone parsers may fail in the clean copy.
+
+## Export
+
+`export` takes gitall's options like `sync` and asks the platform for its own export of every
+repository: the GitLab Project Export API, or the GitHub Migrations API with one repository per
+migration. Bitbucket has no export API. Each archive is saved exactly as the server sends it, as
+`<out>/<server path with / as __>.tar.gz`, and is only read to check that it is complete: GitLab
+needs `VERSION` and `project.bundle`, GitHub `repositories_*.json` and a `.git` directory.
+
+Before a repository is exported it is checked: the default branch must have a commit and no
+`.gitmodules`. A repository with submodules is skipped with status `submodules`: remove them in a
+final commit, or pass `--include-submodules`. Starts are kept 10 s apart per account (GitLab allows
+6 a minute), `-j` exports run at once (default 4), and `--timeout` minutes are waited for one
+export (default 180). A complete archive that is already there is kept; `--force` exports again.
+`export-status.csv` lists every repository with `ok`, `empty`, `submodules` or `failed`.
+
+GitLab answers 404 to an export request when project export is turned off for the server (admin
+setting `project_export_enabled`) or the token lacks the Maintainer role. The token needs the
+`api` scope.
+
+## Bundle
+
+`bundle` packs export archives by group. A group archive holds every export of the group unpacked
+into a folder named after the repository path, byte for byte, with no archive inside another one,
+and at its root `README.md` (English: what is inside, totals, how to use a folder, one line per
+repository), `metrics.md`, `metrics.csv` (one row per product), `repos.csv` and `prs.csv`.
+
+The repository path comes from the archive name. Groups come from `--groups`, a TSV file of
+`slug<TAB>title<TAB>path prefixes separated by spaces`; the longest matching prefix wins and is
+the product of the repository. Without a match the group is the first `--group-depth` path
+components; `--only-groups` leaves such archives out. For the metrics every archive is opened as a
+bare clone of its branches and tags, with merge requests and their discussions read from
+`merge_requests.ndjson` (GitHub: `pull_requests_*.json` with comments and reviews). An archive
+that cannot be measured is still packed; its Note in `repos.csv` says why.
+
+The descriptions in the README come from `<out>/descriptions.csv`. The first run writes it as a
+draft: the description on the hosting service or the first paragraph of the README when it is in
+English, followed by the facts (category, language, lines of code, commits, merge requests).
+`needs_review` marks repositories with no English text or with text to translate. Edit the
+`description` column and run again; `--descriptions file` names another file. The GitHub archive
+reader follows the documented migration format and is covered by no live test yet.

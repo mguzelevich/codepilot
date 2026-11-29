@@ -1,6 +1,9 @@
 //! codepilot: repository code metrics and personal-data scrubbing.
 
+mod archive;
 mod authors;
+mod bundle;
+mod export;
 mod gitx;
 mod loc;
 mod metrics;
@@ -87,6 +90,56 @@ enum Command {
     Sync(RemoteArgs),
     /// Download PR / MR metadata of the cloned repositories: state, discussion, linked issues
     Prs(RemoteArgs),
+    /// Export repositories through the platform export API (GitLab project export, GitHub
+    /// migration): one unmodified .tar.gz per repository
+    Export {
+        #[command(flatten)]
+        remote: RemoteArgs,
+        /// where the archives and export-status.csv go
+        #[arg(short, long, value_name = "dir", default_value = "codepilot-export")]
+        out: PathBuf,
+        /// export repositories whose default branch has Git submodules too
+        #[arg(long)]
+        include_submodules: bool,
+        /// export again even when a complete archive is already there
+        #[arg(long)]
+        force: bool,
+        /// minutes to wait for one export to be ready
+        #[arg(long, value_name = "min", default_value_t = 180)]
+        timeout: u64,
+    },
+    /// Pack export archives into one .tar.gz per group: each export unpacked into its own folder,
+    /// metrics and an English README at the root
+    Bundle {
+        /// directories with export archives (*.tar.gz), searched recursively
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// where the group archives, INDEX.csv, descriptions.csv and the overall metrics go
+        #[arg(short, long, value_name = "dir", default_value = "codepilot-bundles")]
+        out: PathBuf,
+        /// groups file: `slug<TAB>title<TAB>path prefixes separated by spaces`, one per line
+        #[arg(long, value_name = "file")]
+        groups: Option<PathBuf>,
+        /// without a groups file, or for repositories it does not match: path components
+        /// that make a group
+        #[arg(long, value_name = "n", default_value_t = 1)]
+        group_depth: usize,
+        /// leave out the archives the groups file does not match
+        #[arg(long)]
+        only_groups: bool,
+        /// repository descriptions to use (CSV with `repo` and `description` columns)
+        /// [default: <out>/descriptions.csv when it exists]
+        #[arg(long, value_name = "file")]
+        descriptions: Option<PathBuf>,
+        /// web address the repository paths are under, for the References column
+        #[arg(long, value_name = "url")]
+        base_url: Option<String>,
+        /// measure the default branch even when another branch has newer commits
+        #[arg(long)]
+        head_only: bool,
+        #[arg(short, long, value_name = "n")]
+        jobs: Option<usize>,
+    },
     /// Compute the CODE METRICS sheet: metrics.md, metrics.csv, repos.csv, prs.csv
     Metrics {
         #[command(flatten)]
@@ -469,8 +522,8 @@ fn run_scrub(
     Ok(failed == 0 && leftovers == 0)
 }
 
-fn run_remote(args: RemoteArgs, prs: bool) -> Result<bool> {
-    let remote = remote::context(&remote::Common {
+fn remote_context(args: RemoteArgs) -> Result<remote::Remote> {
+    remote::context(&remote::Common {
         env: args.env,
         root: args.root,
         account: args.account,
@@ -479,7 +532,16 @@ fn run_remote(args: RemoteArgs, prs: bool) -> Result<bool> {
         skip_forks: args.skip_forks,
         dry_run: args.dry_run,
         prefixes: args.prefixes,
-    })?;
+    })
+}
+
+fn run_export(args: RemoteArgs, options: export::Options) -> Result<bool> {
+    let remote = remote_context(args)?;
+    tokio::runtime::Runtime::new()?.block_on(export::run(&remote, options))
+}
+
+fn run_remote(args: RemoteArgs, prs: bool) -> Result<bool> {
+    let remote = remote_context(args)?;
     let runtime = tokio::runtime::Runtime::new()?;
     Ok(runtime.block_on(async {
         if prs {
@@ -495,6 +557,46 @@ fn main() -> ExitCode {
     let result = match cli.command {
         Command::Sync(args) => run_remote(args, false),
         Command::Prs(args) => run_remote(args, true),
+        Command::Export {
+            remote,
+            out,
+            include_submodules,
+            force,
+            timeout,
+        } => {
+            let options = export::Options {
+                dest: out,
+                include_submodules,
+                force,
+                timeout: std::time::Duration::from_secs(timeout.max(1) * 60),
+                jobs: remote.jobs.unwrap_or(4),
+                per_account: false,
+            };
+            run_export(remote, options)
+        }
+        Command::Bundle {
+            paths,
+            out,
+            groups,
+            group_depth,
+            only_groups,
+            descriptions,
+            base_url,
+            head_only,
+            jobs,
+        } => {
+            pool(jobs);
+            bundle::run(&bundle::Options {
+                paths,
+                out,
+                groups,
+                group_depth,
+                only_groups,
+                descriptions,
+                base_url,
+                newest: !head_only,
+            })
+        }
         Command::Metrics {
             local,
             group_depth,

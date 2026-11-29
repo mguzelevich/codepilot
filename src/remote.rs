@@ -133,12 +133,15 @@ pub fn context(common: &Common) -> Result<Remote> {
     })
 }
 
-/// one API call with retries on network errors, 5xx and rate limiting
-async fn send(build: impl Fn() -> RequestBuilder, what: &str) -> Result<reqwest::Response> {
+/// One API call with retries on network errors, 5xx and rate limiting. Any other response, a
+/// client error included, is returned as it is.
+pub(crate) async fn send_any(
+    build: impl Fn() -> RequestBuilder,
+    what: &str,
+) -> Result<reqwest::Response> {
     let mut attempt = 0u32;
     loop {
-        let error = match build().send().await {
-            Ok(res) if res.status().is_success() => return Ok(res),
+        let (error, wait) = match build().send().await {
             Ok(res) => {
                 let status = res.status();
                 let limited = status.as_u16() == 403
@@ -146,29 +149,52 @@ async fn send(build: impl Fn() -> RequestBuilder, what: &str) -> Result<reqwest:
                         .headers()
                         .get("x-ratelimit-remaining")
                         .is_some_and(|v| v.as_bytes() == b"0");
-                let body: String = res
-                    .text()
-                    .await
-                    .unwrap_or_default()
-                    .chars()
-                    .take(300)
-                    .collect();
                 if !(status.is_server_error() || status.as_u16() == 429 || limited) {
-                    bail!("{what} -> {status}: {body}");
+                    return Ok(res);
                 }
-                format!("{status}")
+                let wait = res
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .map(|s| s.clamp(1, 300));
+                (format!("{status}"), wait)
             }
-            Err(e) => format!("{}", e.without_url()),
+            Err(e) => (format!("{}", e.without_url()), None),
         };
         if attempt >= 4 {
             bail!("{what} -> {error} (failed after {} attempts)", attempt + 1);
         }
-        tokio::time::sleep(Duration::from_secs(4u64 << attempt)).await;
+        let wait = wait.unwrap_or(4u64 << attempt);
+        tokio::time::sleep(Duration::from_secs(wait)).await;
         attempt += 1;
     }
 }
 
-fn s(v: &Value) -> String {
+/// one API call that must succeed, with the retries of [`send_any`]
+pub(crate) async fn send(
+    build: impl Fn() -> RequestBuilder,
+    what: &str,
+) -> Result<reqwest::Response> {
+    let res = send_any(build, what).await?;
+    let status = res.status();
+    if status.is_success() {
+        return Ok(res);
+    }
+    bail!("{what} -> {status}: {}", body_start(res).await)
+}
+
+/// the first 300 characters of a response body, for error messages
+pub(crate) async fn body_start(res: reqwest::Response) -> String {
+    res.text()
+        .await
+        .unwrap_or_default()
+        .chars()
+        .take(300)
+        .collect()
+}
+
+pub(crate) fn s(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_string()
 }
 
@@ -325,7 +351,7 @@ async fn github_prs(client: &Client, account: &Account, full_path: &str) -> Resu
     }
 }
 
-fn encode(path: &str) -> String {
+pub(crate) fn encode(path: &str) -> String {
     path.bytes()
         .map(|b| {
             if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
@@ -382,10 +408,7 @@ async fn gitlab_prs(client: &Client, account: &Account, full_path: &str) -> Resu
             let merged = n["state"] == "merged";
             let (title, text, branch) =
                 (s(&n["title"]), s(&n["description"]), s(&n["source_branch"]));
-            // GitLab names a branch made from an issue `<number>-<title>`
-            let from_issue = branch
-                .split_once('-')
-                .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            let from_issue = prs::is_issue_branch(&branch);
             let merge_sha = [&n["merge_commit_sha"], &n["squash_commit_sha"]]
                 .into_iter()
                 .map(s)

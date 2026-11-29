@@ -17,17 +17,17 @@ anyhow = "1.0"
 base64 = "0.23"
 clap = { version = "4.6", features = ["derive"] }
 csv = "1.4"
+flate2 = "1.1"
 gitall-cli = { version = "0.1.1", default-features = false }
 rayon = "1.12"
 regex = "1.13"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tokei = { version = "12.1", default-features = false }
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time"] }
-
-[dev-dependencies]
+tar = "0.4"
 tempfile = "3.27"
+tokei = { version = "12.1", default-features = false }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util"] }
 
 [profile.release]
 lto = "thin"

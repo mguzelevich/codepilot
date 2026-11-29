@@ -125,6 +125,13 @@ pub fn linked_issues(texts: &[&str]) -> u32 {
     found.len() as u32
 }
 
+/// GitLab names a branch made from an issue `<number>-<title>`
+pub fn is_issue_branch(branch: &str) -> bool {
+    branch
+        .split_once('-')
+        .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 pub fn is_bot(login: &str) -> bool {
     let l = login.to_lowercase();
     l.ends_with("[bot]")
