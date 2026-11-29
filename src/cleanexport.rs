@@ -72,11 +72,18 @@ struct Done {
 
 static SHA_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[0-9a-f]{40}\b").unwrap());
 static SHORT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[0-9a-f]{8}\b").unwrap());
+static MENTION_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(^|[^\w.@/+-])@([a-z0-9][a-z0-9._-]{2,})").unwrap());
+/// words after `@` in notes that are no people
+const MENTION_SKIP: [&str; 12] = [
+    "here", "all", "channel", "everyone", "param", "return", "throws", "media", "import", "types",
+    "todo", "group",
+];
 static STAMP_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\d{4}-\d\d-\d\d([T ][0-9:.]+(Z|[+-]\d\d:?\d\d| UTC)?)?$").unwrap()
 });
 
-const PERSON_KEYS: [&str; 14] = [
+const PERSON_KEYS: [&str; 20] = [
     "user",
     "author",
     "commit_author",
@@ -91,6 +98,12 @@ const PERSON_KEYS: [&str; 14] = [
     "owner",
     "created_by",
     "reviewer",
+    "assignees",
+    "reviewers",
+    "approved_by",
+    "participants",
+    "creator",
+    "pusher",
 ];
 const EMAIL_KEYS: [&str; 3] = ["email", "public_email", "invite_email"];
 
@@ -200,6 +213,7 @@ fn json_files(x: &Path, entries: &[Entry]) -> Vec<(PathBuf, bool)> {
         .iter()
         .filter(|e| e.file)
         .filter_map(|e| e.name.as_deref())
+        .filter(|n| !n.starts_with("uploads/") && !n.starts_with("avatar/"))
         .filter(|n| n.ends_with(".json") || n.ends_with(".ndjson"))
         .map(|n| (x.join(n), n.ends_with(".ndjson")))
         .collect()
@@ -324,6 +338,9 @@ fn prepare(archive_path: &Path, rel_file: &str, work: &Path) -> Result<Prepared>
         let Some((sha, name)) = line.split_once(' ') else {
             continue;
         };
+        if name.starts_with(CARRY) || name == CARRY.trim_end_matches('/') {
+            bail!("the repository has a branch under codepilot-refs, the name the rewrite needs");
+        }
         if name.starts_with("refs/heads/") || name.starts_with("refs/tags/") {
             continue;
         }
@@ -340,7 +357,8 @@ fn prepare(archive_path: &Path, rel_file: &str, work: &Path) -> Result<Prepared>
     let mut people = Vec::new();
     for (path, lines) in json_files(&x, &entries) {
         each_value(&path, lines, |text| {
-            if let Ok(v) = serde_json::from_str::<Value>(text) {
+            if !text.trim().is_empty() {
+                let v: Value = serde_json::from_str(text).context("not valid JSON")?;
                 collect_people(&v, "", &rel, &mut people);
             }
             Ok(())
@@ -452,27 +470,73 @@ impl Json<'_> {
                 })
                 .into_owned();
         }
-        if let Some(new) = self.text(&current) {
+        if let Some(new) = self.text(&current, true) {
             current = new;
         }
         (current != text).then_some(current)
     }
 
-    fn text(&mut self, text: &str) -> Option<String> {
+    /// `@login` of anybody, in the registry or not; code words and package scopes stay
+    fn mentions(&self, text: &str) -> Option<String> {
+        if !text.contains('@') {
+            return None;
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut last = 0;
+        for c in MENTION_RE.captures_iter(text) {
+            let m = c.get(2).unwrap();
+            let login = m.as_str().trim_end_matches(['.', '-']);
+            let after = text[m.start() + login.len()..].chars().next();
+            if after == Some('/')
+                || crate::authors::CODE_AT_WORDS.contains(&login)
+                || MENTION_SKIP.contains(&login)
+            {
+                continue;
+            }
+            out.push_str(&text[last..m.start()]);
+            out.push_str(&self.replacer.login(login));
+            last = m.start() + login.len();
+        }
+        if last == 0 {
+            return None;
+        }
+        out.push_str(&text[last..]);
+        (out != text).then_some(out)
+    }
+
+    /// Text of the metadata. `prose` is everything but a diff: titles, descriptions, notes,
+    /// variables. There a line `password = value` is a secret even without quotes, and an
+    /// `@name` is a person.
+    fn text(&mut self, text: &str, prose: bool) -> Option<String> {
         if text.len() < 5 || STAMP_RE.is_match(text) {
             return None;
         }
         if text.len() == 40 && SHA_RE.is_match(text) {
             return self.sha_map.get(text).cloned();
         }
-        let mapped = self.shas(text);
-        let current = mapped.as_deref().unwrap_or(text);
-        let clean = self.replacer.scrub_str(current, &mut self.counts);
-        if clean != current {
-            Some(clean)
-        } else {
-            mapped
+        let mut current = self.shas(text).unwrap_or_else(|| text.to_string());
+        if prose {
+            if let Some(new) = self.mentions(&current) {
+                current = new;
+            }
+            let mut out = String::with_capacity(current.len());
+            let mut hits = 0;
+            for line in current.split_inclusive('\n') {
+                match pii::redact_config_line(line) {
+                    Some(new) => {
+                        hits += 1;
+                        out.push_str(&new);
+                    }
+                    None => out.push_str(line),
+                }
+            }
+            if hits > 0 {
+                self.counts.add("secret", hits);
+                current = out;
+            }
         }
+        let clean = self.replacer.scrub_str(&current, &mut self.counts);
+        (clean != text).then_some(clean)
     }
 
     /// the diff of one file: nothing for a removed path, configuration rules for a config file
@@ -485,11 +549,18 @@ impl Json<'_> {
             let mut out = String::with_capacity(diff.len());
             let mut hits = 0;
             for line in diff.split_inclusive('\n') {
-                let mark = line
-                    .chars()
-                    .next()
-                    .filter(|c| matches!(c, '+' | '-' | ' '))
-                    .map_or(0, char::len_utf8);
+                // `@@ -1,2 +1,3 @@ context line`: the context is a line of the file too
+                let hunk = line
+                    .strip_prefix("@@")
+                    .and_then(|rest| rest.find("@@"))
+                    .map(|at| (at + 4 + 1).min(line.len()))
+                    .filter(|at| line.is_char_boundary(*at));
+                let mark = hunk.unwrap_or_else(|| {
+                    line.chars()
+                        .next()
+                        .filter(|c| matches!(c, '+' | '-' | ' '))
+                        .map_or(0, char::len_utf8)
+                });
                 match pii::redact_config_line(&line[mark..]) {
                     Some(new) => {
                         hits += 1;
@@ -502,7 +573,7 @@ impl Json<'_> {
             self.counts.add("secret", hits);
             current = out;
         }
-        if let Some(new) = self.text(&current) {
+        if let Some(new) = self.text(&current, false) {
             current = new;
         }
         (current != diff).then_some(current)
@@ -545,6 +616,17 @@ impl Json<'_> {
                         done.push(field);
                     }
                 }
+                // a variable: {"key": "DB_PASSWORD", "value": "..."}
+                if map.get("key").is_some_and(Value::is_string)
+                    && map.get("value").is_some_and(Value::is_string)
+                {
+                    let line = format!("{}={}", text_of(map, "key"), text_of(map, "value"));
+                    if pii::redact_config_line(&line).is_some() {
+                        self.set(map, "value", "REDACTED".to_string());
+                        self.counts.add("secret", 1);
+                        done.push("value");
+                    }
+                }
                 for (k, x) in map.iter_mut() {
                     if !done.contains(&k.as_str()) {
                         self.walk(x, k);
@@ -564,7 +646,7 @@ impl Json<'_> {
                 } else if key == "note" {
                     self.note(s)
                 } else {
-                    self.text(s)
+                    self.text(s, true)
                 };
                 if let Some(new) = new {
                     *s = new;
@@ -576,24 +658,28 @@ impl Json<'_> {
     }
 
     /// the clean text of one JSON document, `None` when nothing changes
-    fn document(&mut self, text: &str) -> Option<String> {
-        let mut v: Value = serde_json::from_str(text).ok()?;
+    fn document(&mut self, text: &str) -> Result<Option<String>> {
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        // a document that cannot be read cannot be cleaned: the archive fails
+        let mut v: Value = serde_json::from_str(text).context("not valid JSON")?;
         let before = self.changed;
         self.walk(&mut v, "");
-        (self.changed != before).then(|| {
+        Ok((self.changed != before).then(|| {
             let mut out = serde_json::to_string(&v).unwrap_or_else(|_| text.to_string());
             if text.ends_with('\n') {
                 out.push('\n');
             }
             out
-        })
+        }))
     }
 
     fn file(&mut self, path: &Path, lines: bool) -> Result<()> {
         let fresh = path.with_extension("codepilot-new");
         let mut out = BufWriter::with_capacity(1 << 20, File::create(&fresh)?);
         each_value(path, lines, |text| {
-            match self.document(text) {
+            match self.document(text)? {
                 Some(new) => out.write_all(new.as_bytes())?,
                 None => out.write_all(text.as_bytes())?,
             }
@@ -802,7 +888,28 @@ pub fn run(opts: &Options) -> Result<bool> {
     }
     let work = tempfile::Builder::new()
         .prefix(".codepilot-work-")
-        .tempdir_in(&opts.dest)?;
+        .tempdir_in(&opts.out)?;
+    let mut names: Vec<&str> = found.iter().map(|(_, rel)| rel.as_str()).collect();
+    names.extend(found.iter().filter_map(|(p, _)| p.file_name()?.to_str()));
+    names.sort();
+    if let Some(pair) = names
+        .windows(2)
+        .find(|w| w[0] == w[1] && w[0].contains('/'))
+    {
+        bail!("{} is found twice in the scanned directories", pair[0]);
+    }
+    let mut files: Vec<&str> = found
+        .iter()
+        .filter_map(|(p, _)| p.file_name()?.to_str())
+        .collect();
+    files.sort();
+    if let Some(pair) = files.windows(2).find(|w| w[0] == w[1]) {
+        bail!("two archives are named {}", pair[0]);
+    }
+    // what an earlier run left for these archives must not pass for the result of this one
+    for (_, rel) in &found {
+        let _ = std::fs::remove_file(opts.dest.join(rel));
+    }
     eprintln!(
         "scrub-export: {} archives -> {}",
         found.len(),
@@ -850,7 +957,18 @@ pub fn run(opts: &Options) -> Result<bool> {
     if let Some(file) = &opts.secrets {
         let text = std::fs::read_to_string(file)
             .with_context(|| format!("cannot read {}", file.display()))?;
-        let values: Vec<String> = text.lines().map(str::to_string).collect();
+        let values: Vec<String> = text
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let short = values
+            .iter()
+            .filter(|v| !v.trim().is_empty() && v.trim().len() < 8)
+            .count();
+        if short > 0 {
+            eprintln!("warning: {short} values of --secrets are under 8 characters and ignored");
+        }
         replacer.set_literals(&values);
     }
     let words = replacer.forbidden();
@@ -931,9 +1049,10 @@ pub fn run(opts: &Options) -> Result<bool> {
                 counts.merge(&d.counts);
                 leftovers +=
                     o.leftover_identities.len() as u64 + o.leftover_files + d.json_leftovers;
+                let left = o.leftover_identities.len() as u64 + o.leftover_files + d.json_leftovers;
                 let mut rec = vec![
                     name.clone(),
-                    "clean".into(),
+                    if left > 0 { "leftovers" } else { "clean" }.into(),
                     d.size.to_string(),
                     o.commits.to_string(),
                     o.identities.to_string(),

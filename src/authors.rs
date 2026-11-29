@@ -115,7 +115,7 @@ const BOT_MARKERS: [&str; 10] = [
     "web-flow",
 ];
 
-const CODE_AT_WORDS: [&str; 30] = [
+pub const CODE_AT_WORDS: [&str; 30] = [
     "main",
     "override",
     "property",
