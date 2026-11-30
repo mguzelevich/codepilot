@@ -1277,7 +1277,10 @@ mod tests {
     #[test]
     fn known_tokens() {
         let mut c = Counts::default();
-        let text = format!("notify: https://hooks.slack.com/{}/T01ABCDEF/B02GHIJKL/abcdefGHIJKL0123456789xy\njwt eyJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJzaG9wIn0.c2lnbmF0dXJlLXZhbHVl done\n", "services");
+        let text = format!(
+            "notify: https://hooks.slack.com/{}/T01ABCDEF/B02GHIJKL/abcdefGHIJKL0123456789xy\njwt eyJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJzaG9wIn0.c2lnbmF0dXJlLXZhbHVl done\n",
+            "services"
+        );
         let out = redact(&text, &mut c, &|e| e.to_string()).unwrap();
         assert!(!out.contains("hooks.slack.com/services/T01"), "{out}");
         assert!(!out.contains("eyJhbGci"), "{out}");
