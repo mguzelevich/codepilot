@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine as _;
 use gitall::config::{Account, ProviderType};
 use gitall::engine::{ListEvent, start_listing};
 use gitall::providers::{MAX_PAGE_SIZE, Repo};
@@ -26,6 +27,8 @@ use crate::remote::{Remote, body_start, encode, s, send, send_any};
 pub struct Options {
     pub dest: PathBuf,
     pub include_submodules: bool,
+    /// GitLab: before the export, push a branch without the submodules
+    pub strip_submodules: bool,
     pub force: bool,
     pub timeout: Duration,
     pub jobs: usize,
@@ -272,10 +275,18 @@ async fn export_one(
         };
         match check {
             Check::Skip(status, why) => return Ok(Outcome::Skipped(status, why)),
-            Check::Submodules if !opts.include_submodules => {
+            Check::Submodules(branch)
+                if opts.strip_submodules && account.kind == ProviderType::Gitlab =>
+            {
+                let note = gitlab_strip_submodules(&clients.api, account, &repo.full_path, &branch)
+                    .await
+                    .context("cannot push the branch without submodules")?;
+                eprintln!("    {}: {note}", repo.full_path);
+            }
+            Check::Submodules(_) if !opts.include_submodules => {
                 return Ok(Outcome::Skipped(
                     "submodules",
-                    "the default branch has .gitmodules: remove the submodules in a final commit, or use --include-submodules".into(),
+                    "the default branch has .gitmodules: remove the submodules in a final commit, or use --strip-submodules or --include-submodules".into(),
                 ));
             }
             _ => {}
@@ -317,7 +328,8 @@ async fn export_one(
 
 enum Check {
     Ready,
-    Submodules,
+    /// the default branch has `.gitmodules`; carries the name of that branch
+    Submodules(String),
     Skip(&'static str, String),
 }
 
@@ -389,9 +401,156 @@ async fn gitlab_check(client: &Client, account: &Account, full: &str) -> Result<
         encode(&branch)
     );
     if file_exists(|| auth(client.head(&url)), &format!("HEAD {url}")).await? {
-        return Ok(Check::Submodules);
+        return Ok(Check::Submodules(branch));
     }
     Ok(Check::Ready)
+}
+
+/// the branch `--strip-submodules` pushes
+pub const NO_SUBMODULES: &str = "export/no-submodules";
+
+/// Pushes [`NO_SUBMODULES`]: one commit on top of the newest branch that continues the default
+/// branch, removing `.gitmodules` and every submodule entry. Nothing else on the server changes;
+/// a branch of that name that is already there is left as it is. The commit is made in the name
+/// of the token's user, which a `member_check` push rule asks for.
+async fn gitlab_strip_submodules(
+    client: &Client,
+    account: &Account,
+    full: &str,
+    default: &str,
+) -> Result<String> {
+    let base = format!("{}/projects/{}", account.api_url, encode(full));
+    let auth = |b: RequestBuilder| b.header("private-token", &account.token);
+    let url = format!("{base}/repository/branches/{}", encode(NO_SUBMODULES));
+    if file_exists(|| auth(client.head(&url)), &format!("HEAD {url}")).await? {
+        return Ok(format!("branch {NO_SUBMODULES} is already there"));
+    }
+    let tip = |name: &str| format!("{base}/repository/branches/{}", encode(name));
+    let url = tip(default);
+    let head = get_json(|| auth(client.get(&url)), &format!("GET {url}")).await?;
+    let head = s(&head["commit"]["id"]);
+    // the newest of the recently updated branches that has the default branch in its history
+    let url = format!("{base}/repository/branches?per_page=20&sort=updated_desc");
+    let branches = get_json(|| auth(client.get(&url)), &format!("GET {url}")).await?;
+    let mut from = default.to_string();
+    for b in branches.as_array().into_iter().flatten() {
+        let name = s(&b["name"]);
+        if name == default {
+            break;
+        }
+        let url = format!(
+            "{base}/repository/merge_base?refs[]={}&refs[]={}",
+            encode(&head),
+            encode(&s(&b["commit"]["id"]))
+        );
+        let Ok(common) = get_json(|| auth(client.get(&url)), &format!("GET {url}")).await else {
+            continue;
+        };
+        if s(&common["id"]) == head {
+            from = name;
+            break;
+        }
+    }
+    let url = format!("{}/user", account.api_url);
+    let me = get_json(|| auth(client.get(&url)), &format!("GET {url}")).await?;
+    let email = [s(&me["commit_email"]), s(&me["email"])]
+        .into_iter()
+        .find(|e| !e.is_empty())
+        .ok_or_else(|| anyhow!("the token's user has no address for the commit"))?;
+    let ident = (s(&me["name"]), email);
+    let remote = format!("{}/{}.git", account.url.trim_end_matches('/'), full);
+    let basic =
+        base64::engine::general_purpose::STANDARD.encode(format!("oauth2:{}", account.token));
+    let header = format!("Authorization: Basic {basic}");
+    let branch = from.clone();
+    let removed = tokio::task::spawn_blocking(move || {
+        push_without_submodules(&remote, &branch, &ident, Some(&header))
+    })
+    .await??;
+    Ok(format!(
+        "pushed {NO_SUBMODULES} from {from}, {removed} submodules removed"
+    ))
+}
+
+/// Fetches the tip of `from`, removes the submodules in one commit and pushes it as
+/// [`NO_SUBMODULES`]. Returns the number of submodule entries removed.
+fn push_without_submodules(
+    remote: &str,
+    from: &str,
+    ident: &(String, String),
+    auth_header: Option<&str>,
+) -> Result<usize> {
+    use std::process::Command;
+    let tmp = tempfile::tempdir()?;
+    let git = |args: &[&str]| -> Result<String> {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
+            .arg(tmp.path())
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_AUTHOR_NAME", &ident.0)
+            .env("GIT_AUTHOR_EMAIL", &ident.1)
+            .env("GIT_COMMITTER_NAME", &ident.0)
+            .env("GIT_COMMITTER_EMAIL", &ident.1);
+        // the token travels in the environment, not on the command line
+        if let Some(header) = auth_header {
+            cmd.env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+                .env("GIT_CONFIG_VALUE_0", header);
+        }
+        let out = cmd.output().context("cannot run git")?;
+        if !out.status.success() {
+            bail!(
+                "git {}: {}",
+                args.first().copied().unwrap_or_default(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    git(&["init", "-q", "--template="])?;
+    git(&[
+        "fetch",
+        "-q",
+        "--depth=1",
+        "--no-recurse-submodules",
+        remote,
+        &format!("refs/heads/{from}"),
+    ])?;
+    // the index alone is enough: no file of the branch is written out
+    git(&["read-tree", "FETCH_HEAD"])?;
+    let mut removed = 0;
+    for line in git(&["ls-files", "-s", "-z"])?.split('\0') {
+        if let Some((meta, path)) = line.split_once('\t')
+            && meta.starts_with("160000 ")
+        {
+            git(&["update-index", "--force-remove", "--", path])?;
+            removed += 1;
+        }
+    }
+    let had_file = git(&["ls-files", "--", ".gitmodules"])?.trim() == ".gitmodules";
+    if had_file {
+        git(&["update-index", "--force-remove", "--", ".gitmodules"])?;
+    }
+    if removed == 0 && !had_file {
+        bail!("the branch {from} has no submodules to remove");
+    }
+    let tree = git(&["write-tree"])?;
+    let commit = git(&[
+        "commit-tree",
+        tree.trim(),
+        "-p",
+        "FETCH_HEAD",
+        "-m",
+        "Remove submodules for the project export",
+    ])?;
+    git(&[
+        "push",
+        "-q",
+        remote,
+        &format!("{}:refs/heads/{NO_SUBMODULES}", commit.trim()),
+    ])?;
+    Ok(removed)
 }
 
 async fn gitlab_export(
@@ -522,7 +681,7 @@ async fn github_check(client: &Client, account: &Account, full: &str) -> Result<
     }
     let url = format!("{base}/contents/.gitmodules?ref={}", encode(&branch));
     if file_exists(|| github(client.get(&url), account), &format!("GET {url}")).await? {
-        return Ok(Check::Submodules);
+        return Ok(Check::Submodules(branch));
     }
     Ok(Check::Ready)
 }
@@ -615,6 +774,69 @@ async fn github_export(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn branch_without_submodules() {
+        use std::process::Command;
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "T")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "T")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&work, &["init", "-q", "-b", "main"]);
+        std::fs::write(work.join("main.c"), "int main() { return 0; }\n").unwrap();
+        std::fs::write(
+            work.join(".gitmodules"),
+            "[submodule \"deps\"]\n\tpath = deps\n\turl = ../deps.git\n",
+        )
+        .unwrap();
+        git(&work, &["add", "main.c", ".gitmodules"]);
+        git(
+            &work,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "160000,1111111111111111111111111111111111111111,deps",
+            ],
+        );
+        git(&work, &["commit", "-q", "-m", "with a submodule"]);
+        let before = git(&work, &["rev-parse", "main"]);
+
+        let remote = work.to_string_lossy().into_owned();
+        let ident = ("Export".to_string(), "export@example.com".to_string());
+        let removed = push_without_submodules(&remote, "main", &ident, None).unwrap();
+        assert_eq!(removed, 1);
+        // the new branch has the sources and no submodule; the old branch did not move
+        let files = git(&work, &["ls-tree", "-r", "--name-only", NO_SUBMODULES]);
+        assert_eq!(files, "main.c");
+        assert_eq!(git(&work, &["rev-parse", "main"]), before);
+        assert_eq!(
+            git(&work, &["rev-parse", &format!("{NO_SUBMODULES}~1")]),
+            before
+        );
+        assert_eq!(
+            git(&work, &["log", "-1", "--format=%an <%ae>", NO_SUBMODULES]),
+            "Export <export@example.com>"
+        );
+    }
 
     #[test]
     fn names() {

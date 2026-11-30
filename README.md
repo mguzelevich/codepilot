@@ -144,6 +144,16 @@ final commit, or pass `--include-submodules`. Starts are kept 10 s apart per acc
 export (default 180). A complete archive that is already there is kept; `--force` exports again.
 `export-status.csv` lists every repository with `ok`, `empty`, `submodules` or `failed`.
 
+`--strip-submodules` (GitLab) is the third way to treat such a repository, and the only option of
+`export` that writes to the server. Before the export it pushes the branch `export/no-submodules`:
+one commit that removes `.gitmodules` and every submodule entry, on top of the newest of the 20
+most recently updated branches that has the default branch in its history (the default branch
+itself when there is none). No other branch is changed and the default branch stays what it was,
+so the archive, which always holds every branch, has both the old branches and the new one. A
+branch of that name that is already there is left as it is. The commit is made in the name of
+the token's user, which a `member_check` push rule asks for; the token needs `write_repository`.
+Without the option nothing is pushed.
+
 GitLab answers 404 to an export request when project export is turned off for the server (admin
 setting `project_export_enabled`) or the token lacks the Maintainer role. The token needs the
 `api` scope.

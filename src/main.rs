@@ -102,6 +102,11 @@ enum Command {
         /// export repositories whose default branch has Git submodules too
         #[arg(long)]
         include_submodules: bool,
+        /// GitLab: for a repository whose default branch has submodules, first push the branch
+        /// `export/no-submodules` (one commit that removes them, on top of the newest branch
+        /// that continues the default one), then export. This writes to the server
+        #[arg(long)]
+        strip_submodules: bool,
         /// export again even when a complete archive is already there
         #[arg(long)]
         force: bool,
@@ -594,12 +599,14 @@ fn main() -> ExitCode {
             remote,
             out,
             include_submodules,
+            strip_submodules,
             force,
             timeout,
         } => {
             let options = export::Options {
                 dest: out,
                 include_submodules,
+                strip_submodules,
                 force,
                 timeout: std::time::Duration::from_secs(timeout.max(1) * 60),
                 jobs: remote.jobs.unwrap_or(4),
