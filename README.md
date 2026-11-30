@@ -176,7 +176,9 @@ still a GitLab project export:
 
 `--drop-dir NAME` removes directories with that name from the history, `--secrets FILE` replaces
 each value listed in the file (one per line, 8 characters or more) by `REDACTED` wherever it is
-written, and `--keep-repos DIR` keeps the clean bare repositories for checks and metrics. The
+written (files of any kind, binary and lock files too, and every value of the metadata; the run
+then reads every object of the clean history, the ref names and the metadata once more and counts
+what still holds a value in `leftover_secrets`), and `--keep-repos DIR` keeps the clean bare repositories for checks and metrics. The
 registry is shared with `scrub` (`--registry`). `scrub-export-report.csv` has one row per archive
 with what was changed and what the final check still found; leftovers make the exit code `1`.
 

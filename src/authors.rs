@@ -633,6 +633,8 @@ pub struct Replacer {
     seed: u64,
     /// values given with `--secrets`: replaced wherever they are written
     literals: Option<AhoCorasick>,
+    /// the same values for the final check: every occurrence, also in a stream
+    literal_scan: Option<AhoCorasick>,
 }
 
 impl Replacer {
@@ -687,6 +689,7 @@ impl Replacer {
             kept,
             seed: fnv(registry.salt.as_bytes(), 0),
             literals: None,
+            literal_scan: None,
         }
     }
 
@@ -706,9 +709,36 @@ impl Replacer {
                 .build(&list)
                 .expect("literal automaton")
         });
+        self.literal_scan =
+            (!list.is_empty()).then(|| AhoCorasick::new(&list).expect("literal automaton"));
     }
 
-    fn replace_literals(&self, data: &[u8], counts: &mut Counts) -> Option<Vec<u8>> {
+    pub fn has_literals(&self) -> bool {
+        self.literal_scan.is_some()
+    }
+
+    /// how many times a `--secrets` value is still written in the data
+    pub fn literal_hits(&self, data: &[u8]) -> u64 {
+        self.literal_scan
+            .as_ref()
+            .map_or(0, |ac| ac.find_iter(data).count() as u64)
+    }
+
+    /// the same for a stream that does not fit in memory
+    pub fn literal_stream_hits(&self, reader: impl std::io::Read) -> std::io::Result<u64> {
+        let Some(ac) = self.literal_scan.as_ref() else {
+            return Ok(0);
+        };
+        let mut hits = 0;
+        for m in ac.stream_find_iter(reader) {
+            m?;
+            hits += 1;
+        }
+        Ok(hits)
+    }
+
+    /// Replaces every `--secrets` value by `REDACTED`, in text or binary data alike.
+    pub fn replace_literals(&self, data: &[u8], counts: &mut Counts) -> Option<Vec<u8>> {
         let ac = self.literals.as_ref()?;
         let mut out: Vec<u8> = Vec::new();
         let (mut last, mut hits) = (0, 0);
@@ -897,6 +927,23 @@ impl Replacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listed_secrets() {
+        let mut r = Replacer::new(&Registry::default());
+        assert!(!r.has_literals());
+        r.set_literals(&["Zx81-very-secret".to_string(), "short".to_string()]);
+        assert!(r.has_literals());
+        let mut c = Counts::default();
+        // binary data: the value goes all the same, the rest is untouched
+        let data = b"\x00\x01key=Zx81-very-secret\x00short\xff";
+        let out = r.replace_literals(data, &mut c).unwrap();
+        assert_eq!(out, b"\x00\x01key=REDACTED\x00short\xff");
+        assert_eq!(c.get("secret"), 1);
+        assert_eq!(r.literal_hits(data), 1);
+        assert_eq!(r.literal_hits(&out), 0);
+        assert_eq!(r.literal_stream_hits(&data[..]).unwrap(), 1);
+    }
 
     fn sight(name: &str, email: &str, login: &str, commits: u64) -> Sighting {
         Sighting {

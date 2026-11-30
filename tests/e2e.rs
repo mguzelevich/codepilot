@@ -1013,3 +1013,72 @@ fn scrub_export_keeps_the_structure() {
     let report = std::fs::read_to_string(out.join("scrub-export-report.csv")).unwrap();
     assert!(report.contains("team__shop-api.tar.gz,clean"), "{report}");
 }
+
+#[test]
+fn scrub_export_removes_listed_secrets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let exports = root.join("exports");
+    make_gitlab_export(root, &exports);
+    let clean = root.join("clean");
+    let out = root.join("out");
+    // one value from a file of the history, one from a merge request title
+    write(
+        root,
+        "secrets.txt",
+        "return sum(items)\nPAY-12 add payments\n",
+    );
+    let (ok, log) = codepilot(&[
+        "scrub-export",
+        &exports.to_string_lossy(),
+        "--dest",
+        &clean.to_string_lossy(),
+        "-o",
+        &out.to_string_lossy(),
+        "--secrets",
+        &root.join("secrets.txt").to_string_lossy(),
+    ]);
+    assert!(ok, "{log}");
+
+    let x = root.join("unpacked");
+    std::fs::create_dir_all(&x).unwrap();
+    let status = Command::new("tar")
+        .arg("xzf")
+        .arg(clean.join("team__shop-api.tar.gz"))
+        .arg("-C")
+        .arg(&x)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let mrs = std::fs::read_to_string(x.join("tree/project/merge_requests.ndjson")).unwrap();
+    assert!(!mrs.contains("PAY-12 add payments"), "{mrs}");
+    assert!(mrs.contains("REDACTED"), "{mrs}");
+
+    let repo = root.join("check.git");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "--bare"], IVAN);
+    git(
+        &repo,
+        &[
+            "fetch",
+            "-q",
+            &x.join("project.bundle").to_string_lossy(),
+            "+refs/*:refs/*",
+        ],
+        IVAN,
+    );
+    let all = git(&repo, &["log", "--all", "-p", "--format=%B"], IVAN);
+    assert!(!all.contains("return sum(items)"), "{all}");
+    assert!(all.contains("REDACTED"), "{all}");
+
+    let report = std::fs::read_to_string(out.join("scrub-export-report.csv")).unwrap();
+    let mut lines = report.lines();
+    let header: Vec<&str> = lines.next().unwrap().split(',').collect();
+    let row: Vec<&str> = lines.next().unwrap().split(',').collect();
+    let col = header
+        .iter()
+        .position(|h| *h == "leftover_secrets")
+        .unwrap();
+    assert_eq!(row[col], "0", "{report}");
+    assert_eq!(row[1], "clean", "{report}");
+}

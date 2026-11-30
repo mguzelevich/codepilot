@@ -72,6 +72,8 @@ struct Done {
     counts: Counts,
     json_values: u64,
     json_leftovers: u64,
+    /// `--secrets` values still written in the history, a ref name or the metadata
+    secret_leftovers: u64,
     uploads: usize,
     refs: usize,
     size: u64,
@@ -660,6 +662,14 @@ impl Json<'_> {
             }
             Value::Array(list) => list.iter_mut().for_each(|x| self.walk(x, key)),
             Value::String(s) => {
+                // a listed secret goes from any value, whatever its key says it is
+                if let Some(new) = self
+                    .replacer
+                    .replace_literals(s.as_bytes(), &mut self.counts)
+                {
+                    *s = String::from_utf8_lossy(&new).into_owned();
+                    self.changed += 1;
+                }
                 let new = if EMAIL_KEYS.contains(&key) || key.ends_with("_email") {
                     (!s.trim().is_empty())
                         .then(|| self.replacer.ident("", s).1)
@@ -824,7 +834,7 @@ fn clean_one(
     }
     done.json_values = json.changed;
     done.counts = json.counts;
-    if let Some(ac) = forbidden {
+    if forbidden.is_some() || replacer.has_literals() {
         for (path, _) in &files {
             let mut reader = BufReader::with_capacity(1 << 20, File::open(path)?);
             let mut line = Vec::new();
@@ -833,9 +843,33 @@ fn clean_one(
                 if reader.read_until(b'\n', &mut line)? == 0 {
                     break;
                 }
-                done.json_leftovers += ac.find_iter(&line).count() as u64;
+                if let Some(ac) = forbidden {
+                    done.json_leftovers += ac.find_iter(&line).count() as u64;
+                }
+                done.secret_leftovers += replacer.literal_hits(&line);
             }
         }
+    }
+    if replacer.has_literals() {
+        // every object of the clean repository, whatever commit or file holds it, and ref names
+        use std::process::Stdio;
+        let mut child = gitx::command(&clean)
+            .args(["cat-file", "--batch-all-objects", "--batch"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("cannot run git cat-file")?;
+        let hits = replacer.literal_stream_hits(BufReader::with_capacity(
+            1 << 20,
+            child.stdout.take().unwrap(),
+        ));
+        let status = child.wait()?;
+        done.secret_leftovers += hits.context("cannot read the clean repository")?;
+        if !status.success() {
+            bail!("git cat-file failed: the clean history could not be checked for secrets");
+        }
+        let refs = gitx::run(&clean, &["for-each-ref", "--format=%(refname)"])?;
+        done.secret_leftovers += replacer.literal_hits(&refs);
     }
 
     let target = opts.dest.join(&p.rel_file);
@@ -1065,6 +1099,7 @@ pub fn run(opts: &Options) -> Result<bool> {
         "leftover_identities",
         "leftover_files_at_head",
         "leftover_in_metadata",
+        "leftover_secrets",
         "error",
     ]);
     csv.write_record(&header)?;
@@ -1076,9 +1111,11 @@ pub fn run(opts: &Options) -> Result<bool> {
                 let o = &d.outcome;
                 let mut counts = o.counts.clone();
                 counts.merge(&d.counts);
-                leftovers +=
-                    o.leftover_identities.len() as u64 + o.leftover_files + d.json_leftovers;
-                let left = o.leftover_identities.len() as u64 + o.leftover_files + d.json_leftovers;
+                let left = o.leftover_identities.len() as u64
+                    + o.leftover_files
+                    + d.json_leftovers
+                    + d.secret_leftovers;
+                leftovers += left;
                 let mut rec = vec![
                     name.clone(),
                     if left > 0 { "leftovers" } else { "clean" }.into(),
@@ -1097,6 +1134,7 @@ pub fn run(opts: &Options) -> Result<bool> {
                     o.leftover_identities.len().to_string(),
                     o.leftover_files.to_string(),
                     d.json_leftovers.to_string(),
+                    d.secret_leftovers.to_string(),
                     String::new(),
                 ]);
                 csv.write_record(rec)?;

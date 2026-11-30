@@ -236,6 +236,17 @@ impl Filter<'_> {
             self.out.blobs_emptied += 1;
             return Vec::new();
         }
+        // a listed secret goes from every kind of file: binary, lock file or text
+        let data = match self.options.redact_blobs {
+            true => match self.replacer.replace_literals(&data, &mut self.out.counts) {
+                Some(new) => {
+                    self.out.blobs += 1;
+                    new
+                }
+                None => data,
+            },
+            false => data,
+        };
         if data.is_empty() || data[..data.len().min(8000)].contains(&0) {
             return data;
         }
