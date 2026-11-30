@@ -28,6 +28,13 @@ use crate::scrub;
 /// refs outside branches and tags (merge request heads, keep-around refs) travel through the
 /// rewrite as branches under this name
 const CARRY: &str = "refs/heads/codepilot-refs/";
+/// the same for a ref that points at a tag object: a branch cannot hold one
+const CARRY_TAGS: &str = "refs/tags/codepilot-refs/";
+
+/// Attachments and snippet repositories: files that are not cleaned and therefore left out.
+fn left_out(name: &str) -> bool {
+    name.starts_with("uploads/") || (name.starts_with("snippets/") && name.ends_with(".bundle"))
+}
 
 pub struct Options {
     pub paths: Vec<PathBuf>,
@@ -275,7 +282,7 @@ fn prepare(archive_path: &Path, rel_file: &str, work: &Path) -> Result<Prepared>
                 std::fs::create_dir_all(parent)?;
             }
             // attachments are not carried over, so they are not written out either
-            if !n.starts_with("uploads/") {
+            if !left_out(&n) {
                 let mut out = BufWriter::new(File::create(&target)?);
                 std::io::copy(&mut entry, &mut out)?;
                 out.flush()?;
@@ -297,7 +304,7 @@ fn prepare(archive_path: &Path, rel_file: &str, work: &Path) -> Result<Prepared>
     if let Some(other) = entries
         .iter()
         .filter_map(|e| e.name.as_deref())
-        .find(|n| n.ends_with(".bundle") && *n != "project.bundle")
+        .find(|n| n.ends_with(".bundle") && *n != "project.bundle" && !left_out(n))
     {
         bail!("{other}: only project.bundle can be cleaned");
     }
@@ -332,12 +339,23 @@ fn prepare(archive_path: &Path, rel_file: &str, work: &Path) -> Result<Prepared>
         )?;
     }
     // everything that is not a branch or a tag becomes a branch for the time of the rewrite
-    let list = gitx::run(&src, &["for-each-ref", "--format=%(objectname) %(refname)"])?;
+    let list = gitx::run(
+        &src,
+        &[
+            "for-each-ref",
+            "--format=%(objectname) %(objecttype) %(refname)",
+        ],
+    )?;
     let mut moves = String::new();
     for line in gitx::lossy(&list).lines() {
-        let Some((sha, name)) = line.split_once(' ') else {
+        let mut fields = line.splitn(3, ' ');
+        let (Some(sha), Some(kind), Some(name)) = (fields.next(), fields.next(), fields.next())
+        else {
             continue;
         };
+        if name.starts_with(CARRY_TAGS) {
+            bail!("the repository has a tag under codepilot-refs, the name the rewrite needs");
+        }
         if name.starts_with(CARRY) || name == CARRY.trim_end_matches('/') {
             bail!("the repository has a branch under codepilot-refs, the name the rewrite needs");
         }
@@ -345,7 +363,8 @@ fn prepare(archive_path: &Path, rel_file: &str, work: &Path) -> Result<Prepared>
             continue;
         }
         let rest = name.strip_prefix("refs/").unwrap_or(name);
-        moves.push_str(&format!("create {CARRY}{rest} {sha}\ndelete {name}\n"));
+        let carry = if kind == "commit" { CARRY } else { CARRY_TAGS };
+        moves.push_str(&format!("create {carry}{rest} {sha}\ndelete {name}\n"));
     }
     update_refs(&src, &moves)?;
 
@@ -726,6 +745,7 @@ fn clean_one(
             "for-each-ref",
             "--format=%(objectname) %(refname)",
             CARRY.trim_end_matches('/'),
+            CARRY_TAGS.trim_end_matches('/'),
         ],
     )?;
     let mut moves = String::new();
@@ -733,7 +753,10 @@ fn clean_one(
         let Some((sha, name)) = line.split_once(' ') else {
             continue;
         };
-        let rest = &name[CARRY.len()..];
+        let rest = name
+            .strip_prefix(CARRY)
+            .or_else(|| name.strip_prefix(CARRY_TAGS))
+            .unwrap_or(name);
         let target = match rest.strip_prefix("keep-around/") {
             Some(_) => format!("refs/keep-around/{sha}"),
             None => format!("refs/{rest}"),
@@ -833,7 +856,7 @@ fn clean_one(
             continue;
         }
         let name = e.name.as_deref().unwrap_or_default();
-        if name.starts_with("uploads/") {
+        if left_out(name) {
             done.uploads += 1;
             continue;
         }
