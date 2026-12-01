@@ -1082,3 +1082,131 @@ fn scrub_export_removes_listed_secrets() {
     assert_eq!(row[col], "0", "{report}");
     assert_eq!(row[1], "clean", "{report}");
 }
+
+#[test]
+fn scrub_export_newest_default() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let exports = root.join("exports");
+    let archive = make_gitlab_export(root, &exports);
+    // the current code moves to a release branch; the project still calls main the default
+    let repo = root.join("team/shop-api");
+    git(
+        &repo,
+        &["checkout", "-q", "-b", "release/2.0", "main"],
+        IVAN,
+    );
+    write(
+        &repo,
+        "src/refunds.py",
+        "def refund(order):\n    return order\n",
+    );
+    git(&repo, &["add", "."], IVAN);
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["commit", "-q", "-m", "refunds"])
+        .env("GIT_AUTHOR_NAME", IVAN.0)
+        .env("GIT_AUTHOR_EMAIL", IVAN.1)
+        .env("GIT_COMMITTER_NAME", IVAN.0)
+        .env("GIT_COMMITTER_EMAIL", IVAN.1)
+        .env("GIT_COMMITTER_DATE", "2035-01-01T00:00:00Z")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    git(&repo, &["checkout", "-q", "main"], IVAN);
+    let x = root.join("export-src");
+    std::fs::remove_file(x.join("project.bundle")).unwrap();
+    git(
+        &repo,
+        &[
+            "bundle",
+            "create",
+            "-q",
+            &x.join("project.bundle").to_string_lossy(),
+            "--all",
+        ],
+        IVAN,
+    );
+    let packed = Command::new("tar")
+        .env("COPYFILE_DISABLE", "1")
+        .arg("czf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&x)
+        .arg(".")
+        .status()
+        .unwrap();
+    assert!(packed.success());
+
+    let unpack = |dir: &Path| {
+        let x = dir.join("unpacked");
+        std::fs::create_dir_all(&x).unwrap();
+        let status = Command::new("tar")
+            .arg("xzf")
+            .arg(dir.join("team__shop-api.tar.gz"))
+            .arg("-C")
+            .arg(&x)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let heads = Command::new("git")
+            .args(["bundle", "list-heads"])
+            .arg(x.join("project.bundle"))
+            .output()
+            .unwrap();
+        let heads = String::from_utf8_lossy(&heads.stdout).into_owned();
+        let id = |name: &str| {
+            heads
+                .lines()
+                .find(|l| l.ends_with(name))
+                .and_then(|l| l.split(' ').next())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let project = std::fs::read_to_string(x.join("tree/project.json")).unwrap();
+        (
+            id(" HEAD"),
+            id(" refs/heads/main"),
+            id(" refs/heads/release/2.0"),
+            project,
+        )
+    };
+
+    // without the option the default branch stays what the export says
+    let plain = root.join("plain");
+    let (ok, log) = codepilot(&[
+        "scrub-export",
+        &exports.to_string_lossy(),
+        "--dest",
+        &plain.to_string_lossy(),
+        "-o",
+        &root.join("out1").to_string_lossy(),
+    ]);
+    assert!(ok, "{log}");
+    let (head, main, _, project) = unpack(&plain);
+    assert_eq!(head, main);
+    assert!(project.contains(r#""default_branch": "main""#), "{project}");
+
+    let newest = root.join("newest");
+    let (ok, log) = codepilot(&[
+        "scrub-export",
+        &exports.to_string_lossy(),
+        "--dest",
+        &newest.to_string_lossy(),
+        "-o",
+        &root.join("out2").to_string_lossy(),
+        "--newest-default",
+    ]);
+    assert!(ok, "{log}");
+    let (head, main, release, project) = unpack(&newest);
+    assert_eq!(head, release);
+    assert_ne!(head, main);
+    assert!(
+        project.contains(r#""default_branch":"release/2.0""#),
+        "{project}"
+    );
+    let report = std::fs::read_to_string(root.join("out2/scrub-export-report.csv")).unwrap();
+    assert!(report.contains(",release/2.0,main,"), "{report}");
+}

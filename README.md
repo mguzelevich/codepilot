@@ -182,6 +182,12 @@ what still holds a value in `leftover_secrets`), and `--keep-repos DIR` keeps th
 registry is shared with `scrub` (`--registry`). `scrub-export-report.csv` has one row per archive
 with what was changed and what the final check still found; leftovers make the exit code `1`.
 
+`--newest-default` makes the branch with the newest commits the default branch of the clean
+archive, when those commits are not in the default branch of the export already: `HEAD` of
+`project.bundle` and `default_branch` of `tree/project.json` then name that branch (a `release/*`,
+`develop` or any other, whatever its name). No branch is moved or removed, and nothing changes on
+the server. The report has both names in `default_branch` and `default_branch_in_export`.
+
 An archive with a wiki or design bundle, or with LFS objects, is refused: those parts cannot be
 cleaned. A value that only a secret scanner recognises (a base64 block inside a string, a token
 in a script) is not found by the detectors: run the scanner over `--keep-repos`, put what it

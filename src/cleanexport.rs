@@ -47,6 +47,8 @@ pub struct Options {
     pub keep_repos: Option<PathBuf>,
     /// file with one value per line that is replaced by `REDACTED` wherever it is written
     pub secrets: Option<PathBuf>,
+    /// make the branch with the newest commits the default branch of the clean archive
+    pub newest_default: bool,
 }
 
 struct Entry {
@@ -74,6 +76,9 @@ struct Done {
     json_leftovers: u64,
     /// `--secrets` values still written in the history, a ref name or the metadata
     secret_leftovers: u64,
+    /// default branch of the clean archive, and the one of the export when it was another
+    default_branch: String,
+    was_default: String,
     uploads: usize,
     refs: usize,
     size: u64,
@@ -775,6 +780,17 @@ fn clean_one(
         done.refs += 1;
     }
     update_refs(&clean, &moves)?;
+    let named = gitx::default_branch(&clean, "HEAD");
+    done.default_branch = named.clone();
+    if opts.newest_default
+        && let Some((newest, name)) = gitx::newest_branch(&clean, "HEAD")
+        && newest.starts_with("refs/heads/")
+    {
+        // the current code is on another branch than the one the project calls default
+        gitx::run(&clean, &["symbolic-ref", "HEAD", &newest])?;
+        done.default_branch = name;
+        done.was_default = named;
+    }
     // fast-import writes a pack with few deltas: without this the bundle is several times larger
     gitx::run(
         &clean,
@@ -834,6 +850,14 @@ fn clean_one(
     }
     done.json_values = json.changed;
     done.counts = json.counts;
+    if !done.was_default.is_empty() {
+        // the project names the same default branch as HEAD of the bundle
+        let path = x.join("tree/project.json");
+        let mut project: Value = serde_json::from_str(&std::fs::read_to_string(&path)?)
+            .context("tree/project.json is not valid JSON")?;
+        project["default_branch"] = Value::String(done.default_branch.clone());
+        std::fs::write(&path, serde_json::to_string(&project)?)?;
+    }
     if forbidden.is_some() || replacer.has_literals() {
         for (path, _) in &files {
             let mut reader = BufReader::with_capacity(1 << 20, File::open(path)?);
@@ -1093,6 +1117,8 @@ pub fn run(opts: &Options) -> Result<bool> {
         "metadata_values_changed",
         "attachments_removed",
         "other_refs_kept",
+        "default_branch",
+        "default_branch_in_export",
     ];
     header.extend(KINDS);
     header.extend([
@@ -1128,6 +1154,12 @@ pub fn run(opts: &Options) -> Result<bool> {
                     d.json_values.to_string(),
                     d.uploads.to_string(),
                     d.refs.to_string(),
+                    d.default_branch.clone(),
+                    if d.was_default.is_empty() {
+                        d.default_branch.clone()
+                    } else {
+                        d.was_default.clone()
+                    },
                 ];
                 rec.extend(KINDS.iter().map(|k| counts.get(k).to_string()));
                 rec.extend([

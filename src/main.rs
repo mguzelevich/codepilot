@@ -193,6 +193,11 @@ enum Command {
         /// written (history, messages, metadata); values under 8 characters are ignored
         #[arg(long, value_name = "file")]
         secrets: Option<PathBuf>,
+        /// make the branch with the newest commits the default branch of the clean archive
+        /// (HEAD of project.bundle and default_branch of the project), when those commits are
+        /// not in the default branch of the export already
+        #[arg(long)]
+        newest_default: bool,
         #[arg(short, long, value_name = "n")]
         jobs: Option<usize>,
     },
@@ -667,6 +672,7 @@ fn main() -> ExitCode {
             keep_repos,
             drop_dir,
             secrets,
+            newest_default,
             jobs,
         } => {
             pool(jobs);
@@ -683,6 +689,7 @@ fn main() -> ExitCode {
                 },
                 keep_repos,
                 secrets,
+                newest_default,
             })
         }
         Command::Scrub {
