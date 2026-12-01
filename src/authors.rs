@@ -713,6 +713,30 @@ impl Replacer {
             (!list.is_empty()).then(|| AhoCorasick::new(&list).expect("literal automaton"));
     }
 
+    /// Logins of the registry written inside a name, such as the branch
+    /// `ivan.petrenko-main-patch-12345` of GitLab's web editor: (login, pseudonym). Short logins
+    /// are left out, they are too often ordinary words.
+    pub fn logins_in(&self, name: &str) -> Vec<(String, String)> {
+        let lower = name.to_lowercase();
+        let bytes = lower.as_bytes();
+        let mut found = Vec::new();
+        for (login, p) in &self.by_login {
+            if login.len() < 6 || *login == p.login.to_lowercase() {
+                continue;
+            }
+            let whole = lower.match_indices(login.as_str()).any(|(at, m)| {
+                let before = at.checked_sub(1).map(|i| bytes[i]);
+                let after = bytes.get(at + m.len()).copied();
+                !before.is_some_and(|b| b.is_ascii_alphanumeric())
+                    && !after.is_some_and(|b| b.is_ascii_alphanumeric())
+            });
+            if whole {
+                found.push((login.clone(), p.login.clone()));
+            }
+        }
+        found
+    }
+
     pub fn has_literals(&self) -> bool {
         self.literal_scan.is_some()
     }

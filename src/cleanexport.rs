@@ -23,6 +23,7 @@ use crate::authors::{Registry, Replacer, Sighting};
 use crate::gitx::{self, RepoDir};
 use crate::pii::{self, Counts};
 use crate::prs::Person;
+use crate::rename::Renamer;
 use crate::scrub;
 
 /// refs outside branches and tags (merge request heads, keep-around refs) travel through the
@@ -79,6 +80,8 @@ struct Done {
     /// default branch of the clean archive, and the one of the export when it was another
     default_branch: String,
     was_default: String,
+    /// logins found in branch and tag names and renamed
+    ref_logins: usize,
     uploads: usize,
     refs: usize,
     size: u64,
@@ -422,6 +425,8 @@ fn update_refs(dir: &Path, commands: &str) -> Result<()> {
 struct Json<'a> {
     replacer: &'a Replacer,
     sha_map: &'a HashMap<String, String>,
+    /// logins found in branch and tag names: replaced wherever they are written
+    renamer: Option<&'a Renamer>,
     /// first eight characters of an old commit id -> of the new one, unambiguous ones only
     short: HashMap<String, String>,
     delete_paths: bool,
@@ -667,6 +672,13 @@ impl Json<'_> {
             }
             Value::Array(list) => list.iter_mut().for_each(|x| self.walk(x, key)),
             Value::String(s) => {
+                if let Some(r) = self.renamer {
+                    let new = r.apply_str(s);
+                    if new != *s {
+                        *s = new;
+                        self.changed += 1;
+                    }
+                }
                 // a listed secret goes from any value, whatever its key says it is
                 if let Some(new) = self
                     .replacer
@@ -750,8 +762,33 @@ fn clean_one(
     if let Some(parent) = clean.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let outcome = scrub::scrub_repo(&src, &clean, replacer, opts.scrub, None)?;
-    let mut done = Done::default();
+    // a branch or tag named after somebody: that login is renamed in the whole repository,
+    // refs, files, messages and metadata alike
+    let names = gitx::run(
+        &src.path,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads",
+            "refs/tags",
+        ],
+    )?;
+    let mut logins: BTreeMap<String, String> = BTreeMap::new();
+    for name in gitx::lossy(&names).lines() {
+        if !(name.starts_with(CARRY) || name.starts_with(CARRY_TAGS)) {
+            logins.extend(replacer.logins_in(name));
+        }
+    }
+    let pairs: Vec<(String, String)> = logins.into_iter().collect();
+    let renamer = match pairs.is_empty() {
+        true => None,
+        false => Some(Renamer::new(&pairs)?),
+    };
+    let outcome = scrub::scrub_repo(&src, &clean, replacer, opts.scrub, renamer.as_ref())?;
+    let mut done = Done {
+        ref_logins: pairs.len(),
+        ..Default::default()
+    };
 
     // the carried refs get their names back; a keep-around ref is named after its commit
     let list = gitx::run(
@@ -835,6 +872,7 @@ fn clean_one(
     let mut json = Json {
         replacer,
         sha_map: &outcome.sha_map,
+        renamer: renamer.as_ref(),
         short: short
             .into_iter()
             .filter_map(|(k, v)| v.map(|v| (k, v)))
@@ -1119,6 +1157,7 @@ pub fn run(opts: &Options) -> Result<bool> {
         "other_refs_kept",
         "default_branch",
         "default_branch_in_export",
+        "logins_in_ref_names_renamed",
     ];
     header.extend(KINDS);
     header.extend([
@@ -1138,6 +1177,7 @@ pub fn run(opts: &Options) -> Result<bool> {
                 let mut counts = o.counts.clone();
                 counts.merge(&d.counts);
                 let left = o.leftover_identities.len() as u64
+                    + o.leftover_renames.len() as u64
                     + o.leftover_files
                     + d.json_leftovers
                     + d.secret_leftovers;
@@ -1160,6 +1200,7 @@ pub fn run(opts: &Options) -> Result<bool> {
                     } else {
                         d.was_default.clone()
                     },
+                    d.ref_logins.to_string(),
                 ];
                 rec.extend(KINDS.iter().map(|k| counts.get(k).to_string()));
                 rec.extend([

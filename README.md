@@ -125,7 +125,7 @@ not pseudonyms, and searches HEAD for registry addresses. Anything found is repo
 and makes the exit code `1`. `--keep-paths` and `--aliases-only` narrow what is done; `--bundle`
 writes one `.bundle` file per repository.
 
-Known limits: lock files, minified bundles, binaries and blobs over 64 MB are not rewritten (row-data files of that size lose their content). Single
+Known limits: lock files, minified bundles and binaries are not rewritten. A file over 64 MB is too big to check and loses its content: its path stays, with a one-line note in place of the data (with `--aliases-only` only row-data files of that size do). Single
 word names are replaced in commit identities only, not inside files. Phone-like test data is zeroed
 too, so tests of phone parsers may fail in the clean copy.
 

@@ -393,12 +393,15 @@ impl Filter<'_> {
                         self.out.blobs_emptied += 1;
                         std::io::copy(&mut (&mut rd).take(size as u64), &mut std::io::sink())?;
                         wr.write_all(b"data 0\n")?;
-                    } else if paths.iter().any(|p| pii::is_bulk_data(p)) {
-                        // too big to rewrite and too likely to be an export: the path stays,
-                        // the content does not
+                    } else if self.options.redact_blobs
+                        || paths.iter().any(|p| pii::is_bulk_data(p))
+                    {
+                        // too big to read: an export, an image of a build, an archive. What
+                        // cannot be checked is not delivered: the path stays, the content
+                        // does not
                         self.out.blobs_emptied += 1;
                         std::io::copy(&mut (&mut rd).take(size as u64), &mut std::io::sink())?;
-                        let note = b"removed: data file over 64 MB\n";
+                        let note = b"removed: file over 64 MB, too big to check\n";
                         writeln!(wr, "data {}", note.len())?;
                         wr.write_all(note)?;
                     } else {
