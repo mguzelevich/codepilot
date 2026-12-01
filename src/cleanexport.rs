@@ -50,6 +50,8 @@ pub struct Options {
     pub secrets: Option<PathBuf>,
     /// make the branch with the newest commits the default branch of the clean archive
     pub newest_default: bool,
+    /// end the default branch of the clean archive with a commit that removes its submodules
+    pub strip_submodules: bool,
 }
 
 struct Entry {
@@ -82,6 +84,8 @@ struct Done {
     was_default: String,
     /// logins found in branch and tag names and renamed
     ref_logins: usize,
+    /// submodule entries removed from the default branch by a final commit
+    submodules: usize,
     uploads: usize,
     refs: usize,
     size: u64,
@@ -828,6 +832,9 @@ fn clean_one(
         done.default_branch = name;
         done.was_default = named;
     }
+    if opts.strip_submodules {
+        done.submodules = strip_submodules(&clean, p.tmp.path())?;
+    }
     // fast-import writes a pack with few deltas: without this the bundle is several times larger
     gitx::run(
         &clean,
@@ -974,6 +981,81 @@ fn clean_one(
     }
     done.outcome = outcome;
     Ok(done)
+}
+
+/// Ends the default branch with one commit that removes `.gitmodules` and every submodule entry.
+/// Only the clean repository changes: the commit is made here, by nobody in particular, one
+/// second after the commit it follows. Returns the number of submodule entries removed.
+fn strip_submodules(repo: &Path, tmp: &Path) -> Result<usize> {
+    let Some(head) = gitx::text(repo, &["symbolic-ref", "-q", "HEAD"]) else {
+        return Ok(0);
+    };
+    let Some(tip) = gitx::text(repo, &["rev-parse", "--verify", "-q", &head]) else {
+        return Ok(0);
+    };
+    let index = tmp.join("strip-submodules.index");
+    let _ = std::fs::remove_file(&index);
+    let empty = tmp.join("strip-submodules.worktree");
+    std::fs::create_dir_all(&empty)?;
+    let git = |args: &[&str], date: Option<&str>| -> Result<String> {
+        let mut cmd = gitx::command(repo);
+        // the repository is bare; the index commands want a work tree, an empty one will do
+        cmd.args(args)
+            .env("GIT_INDEX_FILE", &index)
+            .env("GIT_DIR", repo)
+            .env("GIT_WORK_TREE", &empty);
+        if let Some(date) = date {
+            for who in ["AUTHOR", "COMMITTER"] {
+                cmd.env(format!("GIT_{who}_NAME"), "codepilot")
+                    .env(format!("GIT_{who}_EMAIL"), "codepilot@example.invalid")
+                    .env(format!("GIT_{who}_DATE"), date);
+            }
+        }
+        let out = cmd.output().context("cannot run git")?;
+        if !out.status.success() {
+            bail!(
+                "git {}: {}",
+                args.first().copied().unwrap_or_default(),
+                gitx::lossy(&out.stderr).trim()
+            );
+        }
+        Ok(gitx::lossy(&out.stdout))
+    };
+    git(&["read-tree", &tip], None)?;
+    let mut removed = 0;
+    let mut file = false;
+    for line in git(&["ls-files", "-s", "-z"], None)?.split('\0') {
+        let Some((meta, path)) = line.split_once('\t') else {
+            continue;
+        };
+        let link = meta.starts_with("160000 ");
+        if link || path == ".gitmodules" {
+            git(&["update-index", "--force-remove", "--", path], None)?;
+            removed += usize::from(link);
+            file |= !link;
+        }
+    }
+    if removed > 0 || file {
+        let tree = git(&["write-tree"], None)?;
+        let seconds: i64 = git(&["log", "-1", "--format=%ct", &tip], None)?
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        let commit = git(
+            &[
+                "commit-tree",
+                tree.trim(),
+                "-p",
+                &tip,
+                "-m",
+                "Remove submodules",
+            ],
+            Some(&format!("{} +0000", seconds + 1)),
+        )?;
+        git(&["update-ref", &head, commit.trim(), &tip], None)?;
+    }
+    let _ = std::fs::remove_file(&index);
+    Ok(removed)
 }
 
 /// Writes an entry under the exact name it had: the header as it was when the name fits in it.
@@ -1158,6 +1240,7 @@ pub fn run(opts: &Options) -> Result<bool> {
         "default_branch",
         "default_branch_in_export",
         "logins_in_ref_names_renamed",
+        "submodules_removed",
     ];
     header.extend(KINDS);
     header.extend([
@@ -1201,6 +1284,7 @@ pub fn run(opts: &Options) -> Result<bool> {
                         d.was_default.clone()
                     },
                     d.ref_logins.to_string(),
+                    d.submodules.to_string(),
                 ];
                 rec.extend(KINDS.iter().map(|k| counts.get(k).to_string()));
                 rec.extend([

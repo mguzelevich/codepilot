@@ -198,6 +198,10 @@ enum Command {
         /// not in the default branch of the export already
         #[arg(long)]
         newest_default: bool,
+        /// end the default branch of the clean archive with a commit that removes its
+        /// submodules (`.gitmodules` and the entries). Only the archive changes, not the server
+        #[arg(long)]
+        strip_submodules: bool,
         #[arg(short, long, value_name = "n")]
         jobs: Option<usize>,
     },
@@ -673,6 +677,7 @@ fn main() -> ExitCode {
             drop_dir,
             secrets,
             newest_default,
+            strip_submodules,
             jobs,
         } => {
             pool(jobs);
@@ -690,6 +695,7 @@ fn main() -> ExitCode {
                 keep_repos,
                 secrets,
                 newest_default,
+                strip_submodules,
             })
         }
         Command::Scrub {

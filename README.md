@@ -188,6 +188,11 @@ archive, when those commits are not in the default branch of the export already:
 `develop` or any other, whatever its name). No branch is moved or removed, and nothing changes on
 the server. The report has both names in `default_branch` and `default_branch_in_export`.
 
+`--strip-submodules` ends the default branch of the clean archive (the newest one with
+`--newest-default`) with one commit that removes `.gitmodules` and every submodule entry. The
+commit exists in the archive only: unlike `export --strip-submodules` nothing is pushed.
+`submodules_removed` in the report counts the entries.
+
 An archive with a wiki or design bundle, or with LFS objects, is refused: those parts cannot be
 cleaned. A value that only a secret scanner recognises (a base64 block inside a string, a token
 in a script) is not found by the detectors: run the scanner over `--keep-repos`, put what it

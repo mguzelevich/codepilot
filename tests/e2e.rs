@@ -1101,7 +1101,23 @@ fn scrub_export_newest_default() {
         "src/refunds.py",
         "def refund(order):\n    return order\n",
     );
+    // the release branch also brings a submodule
+    write(
+        &repo,
+        ".gitmodules",
+        "[submodule \"deps\"]\n\tpath = deps\n\turl = ../deps.git\n",
+    );
     git(&repo, &["add", "."], IVAN);
+    git(
+        &repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000,1111111111111111111111111111111111111111,deps",
+        ],
+        IVAN,
+    );
     let out = Command::new("git")
         .arg("-C")
         .arg(&repo)
@@ -1209,4 +1225,66 @@ fn scrub_export_newest_default() {
     );
     let report = std::fs::read_to_string(root.join("out2/scrub-export-report.csv")).unwrap();
     assert!(report.contains(",release/2.0,main,"), "{report}");
+
+    // the new default branch has a submodule: a final commit in the archive removes it
+    let stripped = root.join("stripped");
+    let (ok, log) = codepilot(&[
+        "scrub-export",
+        &exports.to_string_lossy(),
+        "--dest",
+        &stripped.to_string_lossy(),
+        "-o",
+        &root.join("out3").to_string_lossy(),
+        "--newest-default",
+        "--strip-submodules",
+    ]);
+    assert!(ok, "{log}");
+    let (head, _, with_commit, _) = unpack(&stripped);
+    assert_eq!(head, with_commit);
+    assert_ne!(head, release, "no commit was added");
+    let check = root.join("check.git");
+    std::fs::create_dir_all(&check).unwrap();
+    git(&check, &["init", "-q", "--bare"], IVAN);
+    for (dir, name) in [(&newest, "before"), (&stripped, "after")] {
+        git(
+            &check,
+            &[
+                "fetch",
+                "-q",
+                &dir.join("unpacked/project.bundle").to_string_lossy(),
+                &format!("+refs/heads/release/2.0:refs/heads/{name}"),
+            ],
+            IVAN,
+        );
+    }
+    let before = git(&check, &["ls-tree", "-r", "before"], IVAN);
+    let after = git(&check, &["ls-tree", "-r", "after"], IVAN);
+    assert!(before.contains("160000 commit") && before.contains(".gitmodules"));
+    assert!(
+        !after.contains("160000") && !after.contains(".gitmodules"),
+        "{after}"
+    );
+    assert!(after.contains("src/refunds.py"), "{after}");
+    // one commit more than before, and it is the last one (the two runs have their own
+    // pseudonyms, so the commit ids themselves differ)
+    let count = |rev: &str| -> u32 {
+        git(&check, &["rev-list", "--count", rev], IVAN)
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(count("after"), count("before") + 1);
+    assert_eq!(
+        git(&check, &["log", "-1", "--format=%s", "after"], IVAN).trim(),
+        "Remove submodules"
+    );
+    let report = std::fs::read_to_string(root.join("out3/scrub-export-report.csv")).unwrap();
+    let mut lines = report.lines();
+    let header: Vec<&str> = lines.next().unwrap().split(',').collect();
+    let row: Vec<&str> = lines.next().unwrap().split(',').collect();
+    let col = header
+        .iter()
+        .position(|h| *h == "submodules_removed")
+        .unwrap();
+    assert_eq!(row[col], "1", "{report}");
 }
